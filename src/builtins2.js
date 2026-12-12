@@ -1,11 +1,11 @@
 // Builtin library, wider families: encoding, URLs, regex, glob, semver,
-// units, networking, hashes, JWT, civil time, graphs, JSON Patch.
+// units and networking.
 import {
-  Num, Obj, SetV, UNDEF, objOf, setOf, emptyObj, typeName, keyOf, equal,
-  textOf, quoteString, codePoints, utf8Encode, utf8Decode, lookupValue, entriesOf,
-  builtinErr, evalTypeErr, isIntegerNum, numToBigInt,
+  Num, SetV, objOf, setOf, typeName,
+  quoteString, codePoints, utf8Encode, utf8Decode, entriesOf,
+  builtinErr, evalTypeErr, decimalOf, mulNums, truncNum,
 } from './value.js';
-import { def, need, needStr, needArr, needObj, needInt, numOf, setAtPath } from './builtins.js';
+import { def, need, needStr, needObj, needInt, numOf } from './builtins.js';
 
 // ---- base64 / hex ------------------------------------------------------------
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -22,17 +22,23 @@ export function b64Encode(bytes, alphabet, pad) {
   return out;
 }
 function b64Decode(text, alphabet, name) {
-  const clean = text.replace(/=+$/, '');
-  if (clean.length % 4 === 1) throw builtinErr(`${name}: illegal base64 data`);
+  const input = text.replace(/[\r\n]/g, '');
+  const clean = input.replace(/=+$/, '');
+  const padding = input.length - clean.length;
+  const invalid = (at) => builtinErr(`${name}: illegal base64 data at input byte ${at}`);
+  if (padding > 2 || ((padding || alphabet === B64) && input.length % 4 !== 0)) {
+    throw invalid(clean.length - clean.length % 4);
+  }
   const bytes = [];
   let acc = 0, bits = 0;
   for (const ch of clean) {
     const v = alphabet.indexOf(ch);
-    if (v < 0) throw builtinErr(`${name}: illegal base64 data`);
+    if (v < 0) throw invalid(clean.indexOf(ch));
     acc = (acc << 6) | v;
     bits += 6;
     if (bits >= 8) { bits -= 8; bytes.push((acc >> bits) & 255); }
   }
+  if (clean.length % 4 === 1) throw invalid(clean.length - 1);
   return bytes;
 }
 export const base64UrlDecodeBytes = (s) => b64Decode(s, B64URL, 'base64url.decode');
@@ -40,7 +46,7 @@ def('base64.encode', 1, (args) => b64Encode(utf8Encode(needStr('base64.encode', 
 def('base64.decode', 1, (args) => utf8Decode(b64Decode(needStr('base64.decode', args, 0), B64, 'base64.decode')));
 def('base64.is_valid', 1, (args) => {
   const s = needStr('base64.is_valid', args, 0);
-  try { b64Decode(s, B64, 'base64.is_valid'); return s.length % 4 === 0; } catch { return false; }
+  try { b64Decode(s, B64, 'base64.is_valid'); return true; } catch { return false; }
 });
 def('base64url.encode', 1, (args) => b64Encode(utf8Encode(needStr('base64url.encode', args, 0)), B64URL, true));
 def('base64url.encode_no_pad', 1, (args) => b64Encode(utf8Encode(needStr('base64url.encode_no_pad', args, 0)), B64URL, false));
@@ -49,7 +55,12 @@ def('hex.encode', 1, (args) => utf8Encode(needStr('hex.encode', args, 0))
   .map((b) => b.toString(16).padStart(2, '0')).join(''));
 def('hex.decode', 1, (args) => {
   const s = needStr('hex.decode', args, 0);
-  if (s.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(s)) throw builtinErr('hex.decode: illegal hex data');
+  const bad = /[^0-9a-fA-F]/.exec(s);
+  if (bad) {
+    const code = bad[0].charCodeAt(0).toString(16).toUpperCase().padStart(4, '0');
+    throw builtinErr(`hex.decode: encoding/hex: invalid byte: U+${code} '${bad[0]}'`);
+  }
+  if (s.length % 2) throw builtinErr('hex.decode: encoding/hex: odd length hex string');
   const bytes = [];
   for (let i = 0; i < s.length; i += 2) bytes.push(parseInt(s.slice(i, i + 2), 16));
   return utf8Decode(bytes);
@@ -67,16 +78,20 @@ function queryEscape(s) {
   }
   return out;
 }
-function queryUnescape(s, name) {
+function queryUnescape(s, name, plus = true) {
   const bytes = [];
   for (let i = 0; i < s.length; i++) {
-    if (s[i] === '+') bytes.push(32);
+    if (plus && s[i] === '+') bytes.push(32);
     else if (s[i] === '%') {
       const hex = s.slice(i + 1, i + 3);
       if (!/^[0-9a-fA-F]{2}$/.test(hex)) throw builtinErr(`${name}: invalid URL escape`);
       bytes.push(parseInt(hex, 16));
       i += 2;
-    } else bytes.push(...utf8Encode(s[i]));
+    } else {
+      const ch = String.fromCodePoint(s.codePointAt(i));
+      bytes.push(...utf8Encode(ch));
+      i += ch.length - 1;
+    }
   }
   return utf8Decode(bytes);
 }
@@ -87,7 +102,7 @@ def('urlquery.encode_object', 1, (args) => {
   const parts = [];
   for (const [k, v] of obj.pairs) {
     if (typeof k !== 'string') throw evalTypeErr('urlquery.encode_object: operand 1 must be object of strings');
-    const values = Array.isArray(v) ? v : [v];
+    const values = Array.isArray(v) ? v : v instanceof SetV ? v.elems : [v];
     for (const el of values) {
       if (typeof el !== 'string') throw evalTypeErr('urlquery.encode_object: operand 1 must be object of strings');
       parts.push(queryEscape(k) + '=' + queryEscape(el));
@@ -99,7 +114,9 @@ def('urlquery.decode_object', 1, (args) => {
   const s = needStr('urlquery.decode_object', args, 0);
   const map = new Map();
   if (s !== '') {
+    if (s.includes(';')) throw builtinErr('urlquery.decode_object: invalid semicolon separator in query');
     for (const pair of s.split('&')) {
+      if (!pair) continue;
       const eq = pair.indexOf('=');
       const k = queryUnescape(eq < 0 ? pair : pair.slice(0, eq), 'urlquery.decode_object');
       const v = queryUnescape(eq < 0 ? '' : pair.slice(eq + 1), 'urlquery.decode_object');
@@ -110,34 +127,37 @@ def('urlquery.decode_object', 1, (args) => {
   return objOf([...map.entries()].map(([k, v]) => [k, v]));
 });
 function parseURI(s) {
-  const m = /^([A-Za-z][A-Za-z0-9+.-]*):(\/\/([^/?#]*))?([^?#]*)(\?([^#]*))?(#(.*))?$/.exec(s);
-  if (!m) return null;
-  let hostport = m[3] ?? '';
-  let userinfo = '';
-  const at = hostport.lastIndexOf('@');
-  if (at >= 0) { userinfo = hostport.slice(0, at); hostport = hostport.slice(at + 1); }
-  let host = hostport, port = '';
-  const portMatch = /^(.*):([0-9]+)$/.exec(hostport);
-  if (portMatch && !hostport.startsWith('[')) { host = portMatch[1]; port = portMatch[2]; }
-  else if (hostport.startsWith('[')) {
-    const close = hostport.indexOf(']');
-    host = hostport.slice(0, close + 1);
-    if (hostport[close + 1] === ':') port = hostport.slice(close + 2);
-  }
+  const error = (reason) => { throw builtinErr(`uri.parse: parse ${quoteString(s)}: ${reason}`); };
+  if (/[\x00-\x1f\x7f]/.test(s)) error('net/url: invalid control character in URL');
+  const [, scheme, authority = '', raw, query, fragment] =
+    /^(?:([A-Za-z][\w+.\-]*):)?(?:\/\/([^/?#]*))?([^?#]*)(?:\?([^#]*))?(?:#(.*))?$/s.exec(s);
+  if (!scheme && raw.split('/')[0].includes(':')) error('first path segment in URL cannot contain colon');
+  const at = authority.lastIndexOf('@');
+  const user = authority.slice(0, at + 1);
+  if (/[^a-z0-9_.:!$&'()*+,;=@%~-]/i.test(user)) error('net/url: invalid userinfo');
+  const host = authority.slice(at + 1);
+  if (/[\s<>"\\]/.test(host)) error('invalid character in host name');
+  const escape = /%(?!25|[89a-f][0-9a-f]).{0,2}/i.exec(host);
+  if (escape) error('invalid URL escape ' + quoteString(escape[0]));
+  const bracketed = host.startsWith('[');
+  const close = host.lastIndexOf(']');
+  if (bracketed && close < 0) error("missing ']' in host");
+  const colon = bracketed ? close + 1 : host.lastIndexOf(':');
+  const port = colon < 0 ? '' : host.slice(colon);
+  if (port && !/^:\d*$/.test(port)) error('invalid port ' + quoteString(port) + ' after host');
+  const unescape = (part) => queryUnescape(part, 'uri.parse', false);
+  const hostname = bracketed ? host.slice(1, close) : colon < 0 ? host : host.slice(0, colon);
+  const path = scheme && !authority && !raw.startsWith('/') ? '' : unescape(raw);
+  const rawPath = /%2f/i.test(raw) ? raw : path;
   return objOf([
-    ['scheme', m[1]], ['host', host], ['port', port], ['path', m[4] ?? ''],
-    ['query', m[6] ?? ''], ['fragment', m[8] ?? ''], ['userinfo', userinfo],
-  ]);
+    ['scheme', scheme?.toLowerCase()], ['hostname', unescape(hostname)], ['port', port.slice(1)],
+    ['path', path], ['raw_path', rawPath], ['raw_query', query], ['fragment', fragment && unescape(fragment)],
+  ].filter(([, value]) => value));
 }
-def('uri.parse', 1, (args) => {
-  const s = needStr('uri.parse', args, 0);
-  const parsed = parseURI(s);
-  if (!parsed) throw builtinErr(`uri.parse: could not parse ${JSON.stringify(s)}`);
-  return parsed;
-});
+def('uri.parse', 1, (args) => parseURI(needStr('uri.parse', args, 0)));
 def('uri.is_valid', 1, (args) => {
   const s = needStr('uri.is_valid', args, 0);
-  return parseURI(s) !== null && !/[\s\x00-\x1f]/.test(s);
+  try { parseURI(s); return s !== ''; } catch { return false; }
 });
 
 // ---- regex (host RegExp; RE2 differences documented in README) ----------------
@@ -249,16 +269,54 @@ def('regex.template_match', 4, (args) => {
   if (depth !== 0) throw builtinErr(name + ': unbalanced braces in ' + quoteString(template));
   return compileRegex(pattern + escapeRe(template.slice(start)) + '$', name).test(value);
 });
+// The glob subset consists of concatenated atoms with optional repetition.
+// A plus is one mandatory atom followed by a star.
+function regexAtoms(pattern) {
+  const atoms = [];
+  const source = pattern.replace(/^\^/, '').replace(/(?<!\\)\$$/, '');
+  for (const match of source.matchAll(/\\.|\[(?:\\.|[^\]\\])*\]|./gsu)) {
+    const [token] = match;
+    if (token === ']') {
+      throw builtinErr(`regex.globs_match: input:${pattern}, pos:${match.index + 1}, set-close ']' with no preceding '[': the input provided is invalid`);
+    }
+    if (['*', '+', '?'].includes(token)) {
+      const prev = atoms.at(-1);
+      if (!prev || prev.optional) throw builtinErr('regex.globs_match: invalid repetition');
+      if (token === '+') atoms.push({ ...prev });
+      atoms.at(-1).optional = true;
+      atoms.at(-1).repeat = token !== '?';
+    } else {
+      atoms.push({ test: compileRegex(token, 'regex.globs_match') });
+    }
+  }
+  return atoms;
+}
 def('regex.globs_match', 2, (args) => {
-  // Basic intersection check for literal / .* patterns (documented limit).
   const a = needStr('regex.globs_match', args, 0), b = needStr('regex.globs_match', args, 1);
-  const strip = (p) => p.replace(/^\^/, '').replace(/\$$/, '');
-  const [x, y] = [strip(a), strip(b)];
-  if (x === y || x === '.*' || y === '.*') return true;
-  const literal = (p) => (/^[A-Za-z0-9 _\-/.]*$/.test(p) ? p : null);
-  const lx = literal(x), ly = literal(y);
-  if (lx !== null) { try { return compileRegex(b, 'regex.globs_match').test(lx); } catch { return false; } }
-  if (ly !== null) { try { return compileRegex(a, 'regex.globs_match').test(ly); } catch { return false; } }
+  const left = regexAtoms(a), right = regexAtoms(b);
+  // For literal ranges, test their boundaries and one rune on either side.
+  const alphabet = new Set(['0', 'a', 'A', '_', ' ', '\n', '\t', '\0']);
+  for (const ch of a + b) {
+    const n = ch.codePointAt(0);
+    alphabet.add(ch);
+    if (n) alphabet.add(String.fromCodePoint(n - 1));
+    if (n < 0x10ffff) alphabet.add(String.fromCodePoint(n + 1));
+  }
+  const chars = [...alphabet];
+  const pending = [[0, 0]], seen = new Set();
+  while (pending.length) {
+    const [i, j] = pending.pop();
+    const id = i * (right.length + 1) + j;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const x = left[i], y = right[j];
+    if (!x && !y) return true;
+    if (x?.optional) pending.push([i + 1, j]);
+    if (y?.optional) pending.push([i, j + 1]);
+    if (x && y && chars.some((ch) => x.test.test(ch) && y.test.test(ch))) {
+      pending.push([x.repeat ? i : i + 1, y.repeat ? j : j + 1]);
+    }
+  }
   return false;
 });
 
@@ -280,6 +338,7 @@ function globToRegexSource(pattern, delimiters) {
         let cls = '[';
         if (pattern[i] === '!' || pattern[i] === '^') { cls += '^'; i++; }
         while (i < pattern.length && pattern[i] !== ']') cls += pattern[i++];
+        if (i >= pattern.length) throw builtinErr('unclosed character class');
         i++;
         out += cls + ']';
       } else if (ch === '{') {
@@ -322,15 +381,21 @@ def('glob.quote_meta', 1, (args) => needStr('glob.quote_meta', args, 0)
 
 // ---- semver ----------------------------------------------------------------------
 function parseSemver(s) {
-  const m = /^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(s);
+  if (typeof s !== 'string') return null;
+  const m = /^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/.exec(s);
   if (!m) return null;
+  if (m[4]?.split('.').some((id) => !id || /^0[0-9]+$/.test(id))) return null;
+  if (m[5]?.split('.').includes('')) return null;
   return { core: [BigInt(m[1]), BigInt(m[2]), BigInt(m[3])], pre: m[4] ? m[4].split('.') : null };
 }
-def('semver.is_valid', 1, (args) => parseSemver(needStr('semver.is_valid', args, 0)) !== null);
+def('semver.is_valid', 1, (args) => parseSemver(args[0]) !== null);
 def('semver.compare', 2, (args) => {
   const a = parseSemver(needStr('semver.compare', args, 0));
   const b = parseSemver(needStr('semver.compare', args, 1));
-  if (!a || !b) throw builtinErr('semver.compare: invalid semantic version');
+  if (!a || !b) {
+    const i = a ? 1 : 0;
+    throw builtinErr(`semver.compare: operand ${i + 1}: string ${quoteString(args[i])} is not a valid SemVer`);
+  }
   for (let i = 0; i < 3; i++) if (a.core[i] !== b.core[i]) return numOf(a.core[i] < b.core[i] ? -1 : 1);
   if (a.pre === null && b.pre === null) return numOf(0);
   if (a.pre === null) return numOf(1);
@@ -351,32 +416,37 @@ def('semver.compare', 2, (args) => {
 });
 
 // ---- units -----------------------------------------------------------------------
-const UNITS = {
-  b: 1, byte: 1, bytes: 1,
-  kb: 1000, mb: 1000 ** 2, gb: 1000 ** 3, tb: 1000 ** 4, pb: 1000 ** 5, eb: 1000 ** 6,
-  kib: 1024, mib: 1024 ** 2, gib: 1024 ** 3, tib: 1024 ** 4, pib: 1024 ** 5, eib: 1024 ** 6,
-  k: 1000, m: 1000 ** 2, g: 1000 ** 3, t: 1000 ** 4, p: 1000 ** 5, e: 1000 ** 6,
-  ki: 1024, mi: 1024 ** 2, gi: 1024 ** 3, ti: 1024 ** 4,
-};
 function parseUnits(s, name) {
-  const m = /^\s*(-?[0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)?\s*$/.exec(s);
-  if (!m) throw builtinErr(`${name}: could not parse ${JSON.stringify(s)}`);
-  const unit = (m[2] ?? 'b').toLowerCase();
-  if (!(unit in UNITS)) throw builtinErr(`${name}: unknown unit ${JSON.stringify(m[2])}`);
-  return Number(m[1]) * UNITS[unit];
+  const bytes = name === 'units.parse_bytes';
+  const label = bytes ? 'byte amount' : 'amount';
+  if (/\s/.test(s)) throw builtinErr(name + ': spaces not allowed in resource strings');
+  const text = s.replace(/^"(.*)"$/, '$1');
+  if (!/^[+-]?[\d.]/.test(text)) throw builtinErr(name + ': no ' + label + ' provided');
+  const match = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)([a-zA-Z]*)$/.exec(text);
+  if (!match) throw builtinErr(name + ': could not parse ' + label + ' to a number');
+  const amount = new Num(match[1]);
+  const { coeff, exp } = decimalOf(amount);
+  if (Math.abs(exp + coeff.toString().length - 1) > 30102) throw builtinErr(name + ': exponent too large');
+  const suffix = match[2];
+  const unit = suffix.toLowerCase().replace(/b$/, '');
+  let factor = 1n;
+  if (unit && !/^bytes?$/.test(unit)) {
+    if (!/^[kmgtpe]i?$/.test(unit)) throw builtinErr(name + ': unknown unit ' + quoteString(suffix));
+    const power = BigInt('kmgtpe'.indexOf(unit[0]) + 1);
+    factor = (unit.endsWith('i') ? 1024n : 1000n) ** power;
+  }
+  const result = mulNums(amount, !bytes && suffix === 'm' ? new Num('0.001') : numOf(factor));
+  return bytes ? truncNum(result) : result;
 }
-def('units.parse', 1, (args) => {
-  const x = parseUnits(needStr('units.parse', args, 0), 'units.parse');
-  return new Num(Number.isInteger(x) ? String(x) : String(x));
-});
-def('units.parse_bytes', 1, (args) => numOf(Math.trunc(parseUnits(needStr('units.parse_bytes', args, 0), 'units.parse_bytes'))));
+for (const name of ['units.parse', 'units.parse_bytes']) {
+  def(name, 1, (args) => parseUnits(needStr(name, args, 0), name));
+}
 
 // ---- networking ------------------------------------------------------------------
 export function parseIP(s) {
   if (s.includes(':')) {
-    let text = s;
-    const zone = text.indexOf('%');
-    if (zone >= 0) text = text.slice(0, zone);
+    const text = s;
+    if (text.includes('%') || /\..*:/.test(text)) return null;
     const halves = text.split('::');
     if (halves.length > 2) return null;
     const parsePart = (part) => {
@@ -447,6 +517,9 @@ export function parseCIDR(s) {
   if (prefix > ip.bits) return null;
   const hostBits = BigInt(ip.bits - prefix);
   const network = hostBits === 0n ? ip.value : (ip.value >> hostBits) << hostBits;
+  if (ip.bits === 128 && prefix >= 96 && network >> 32n === 0xffffn) {
+    return { network: network & 0xffffffffn, prefix: prefix - 96, bits: 32 };
+  }
   return { network, prefix, bits: ip.bits };
 }
 const cidrText = (c) => formatIP(c.network, c.bits) + '/' + c.prefix;
@@ -457,48 +530,56 @@ function cidrContains(cidr, ipValue, ipBits) {
   return (ipValue >> hostBits) === (cidr.network >> hostBits);
 }
 def('net.cidr_is_valid', 1, (args) => parseCIDR(needStr('net.cidr_is_valid', args, 0)) !== null);
-def('net.cidr_contains', 2, (args) => {
-  const cidr = parseCIDR(needStr('net.cidr_contains', args, 0));
-  if (!cidr) throw builtinErr('net.cidr_contains: invalid CIDR');
-  const other = needStr('net.cidr_contains', args, 1);
+function requireCIDR(name, s) {
+  const cidr = parseCIDR(s);
+  if (!cidr) throw builtinErr(name + ': invalid CIDR address: ' + s);
+  return cidr;
+}
+function containsAddress(name, cidr, other) {
   if (other.includes('/')) {
-    const sub = parseCIDR(other);
-    if (!sub) throw builtinErr('net.cidr_contains: invalid CIDR');
+    const sub = requireCIDR(name, other);
     return sub.prefix >= cidr.prefix && cidrContains(cidr, sub.network, sub.bits);
   }
   const ip = parseIP(other);
-  if (!ip) throw builtinErr('net.cidr_contains: invalid IP');
+  if (!ip) throw builtinErr(name + ': invalid IP address: ' + other);
+  if (ip.bits === 128 && ip.value >> 32n === 0xffffn) return cidrContains(cidr, ip.value & 0xffffffffn, 32);
   return cidrContains(cidr, ip.value, ip.bits);
+}
+def('net.cidr_contains', 2, (args) => {
+  const name = 'net.cidr_contains';
+  return containsAddress(name, requireCIDR(name, needStr(name, args, 0)), needStr(name, args, 1));
 });
 def('net.cidr_intersects', 2, (args) => {
-  const a = parseCIDR(needStr('net.cidr_intersects', args, 0));
-  const b = parseCIDR(needStr('net.cidr_intersects', args, 1));
-  if (!a || !b) throw builtinErr('net.cidr_intersects: invalid CIDR');
+  const name = 'net.cidr_intersects';
+  const a = requireCIDR(name, needStr(name, args, 0));
+  const b = requireCIDR(name, needStr(name, args, 1));
   if (a.bits !== b.bits) return false;
   const [small, big] = a.prefix <= b.prefix ? [a, b] : [b, a];
   return cidrContains(small, big.network, big.bits);
 });
 def('net.cidr_contains_matches', 2, (args) => {
-  const cidrs = need('net.cidr_contains_matches', args, 0, ['array', 'set']);
-  const ips = need('net.cidr_contains_matches', args, 1, ['array', 'set']);
-  const cidrList = (Array.isArray(cidrs) ? cidrs : cidrs.elems).map((c) => {
-    if (typeof c !== 'string' || !parseCIDR(c)) throw builtinErr('net.cidr_contains_matches: invalid CIDR');
-    return [c, parseCIDR(c)];
+  const name = 'net.cidr_contains_matches';
+  const [cidrs, ips] = args.map((_, i) => {
+    const value = need(name, args, i, ['string', 'array', 'set', 'object']);
+    const entries = typeof value === 'string' ? [[value, value]] : entriesOf(value);
+    return entries.map(([key, item]) => {
+      const address = Array.isArray(item) ? item[0] : item;
+      if (typeof address !== 'string') {
+        throw builtinErr(`${name}: operand ${i + 1}: element must be string or non-empty array`);
+      }
+      return [key, i === 0 ? requireCIDR(name, address) : address];
+    });
   });
-  const ipList = Array.isArray(ips) ? ips : ips.elems;
   const out = [];
-  for (const [cidrStr, cidr] of cidrList) {
-    for (const ipStr of ipList) {
-      if (typeof ipStr !== 'string') continue;
-      const ip = parseIP(ipStr);
-      if (ip && cidrContains(cidr, ip.value, ip.bits)) out.push([cidrStr, ipStr]);
+  for (const [k, cidr] of cidrs) {
+    for (const [j, ip] of ips) {
+      if (containsAddress(name, cidr, ip)) out.push([k, j]);
     }
   }
   return setOf(out);
 });
 def('net.cidr_expand', 1, (args) => {
-  const cidr = parseCIDR(needStr('net.cidr_expand', args, 0));
-  if (!cidr) throw builtinErr('net.cidr_expand: invalid CIDR');
+  const cidr = requireCIDR('net.cidr_expand', needStr('net.cidr_expand', args, 0));
   const count = 2n ** BigInt(cidr.bits - cidr.prefix);
   if (count > 65536n) throw builtinErr('net.cidr_expand: range too large');
   const out = [];
@@ -508,8 +589,16 @@ def('net.cidr_expand', 1, (args) => {
 def('net.cidr_merge', 1, (args) => {
   const xs = need('net.cidr_merge', args, 0, ['array', 'set']);
   let cidrs = (Array.isArray(xs) ? xs : xs.elems).map((c) => {
-    if (typeof c !== 'string' || !parseCIDR(c)) throw builtinErr('net.cidr_merge: invalid CIDR');
-    return parseCIDR(c);
+    if (typeof c !== 'string') throw builtinErr('net.cidr_merge: invalid CIDR');
+    if (!c.includes('/')) {
+      const ip = parseIP(c);
+      if (ip?.bits === 128) throw builtinErr('net.cidr_merge: IPv6 invalid: needs prefix length');
+      if (ip) {
+        const first = Number(ip.value >> 24n);
+        c += first < 128 ? '/8' : first < 192 ? '/16' : '/24';
+      }
+    }
+    return requireCIDR('net.cidr_merge', c);
   });
   let changed = true;
   while (changed) {

@@ -9,7 +9,7 @@ import { BUILTINS, setAtPath, unionObjects } from './builtins.js';
 import './builtins2.js';
 import './builtins3.js';
 import { nodeKey, pathKey } from './compile.js';
-import { literalIO, literalReady, termIO, unifyPairs, unifyPairReady } from './safety.js';
+import { literalIO, literalReady, termIO, objectPairs, unifyPairs, unifyPairReady } from './safety.js';
 import { evalRuleSet, lookupObjectRule, lookupRefRule, callFunction } from './rules.js';
 
 export class Context {
@@ -89,7 +89,7 @@ function* evalLiteral(lit, env) {
     } else if (!lit.improvedNot && lit.term.kind === 'call') {
       const { args, arity } = lit.term;
       const inputs = arity === null ? args : args.slice(0, arity);
-      for (const [values, env2] of evaluateCallArgs(inputs, env)) {
+      for (const [values, env2] of evaluateList(inputs, env)) {
         const grounded = values.map((value) => ({ kind: 'scalar', value }));
         const term = { ...lit.term, args: [...grounded, ...args.slice(inputs.length)] };
         if (evalLiteral({ ...inner, term }, env2).next().done) yield [true, env];
@@ -199,7 +199,9 @@ function nodeAtPath(root, path) {
   return node;
 }
 function lookupBase(container, key) {
-  if (container instanceof SetV) return lookupValue(container, key);
+  if (container instanceof SetV || container instanceof Obj && container.map.has(keyOf(key))) {
+    return lookupValue(container, key);
+  }
   const text = key instanceof Num ? key.text : key;
   if (typeof text !== 'string') return UNDEF;
   if (!Array.isArray(container)) return lookupValue(container, text);
@@ -283,9 +285,12 @@ export function* evaluateTerm(term, env) {
         if (index === term.parts.length) { yield [acc, currentEnv]; return; }
         const part = term.parts[index];
         if (part.str !== undefined) { yield* build(index + 1, acc + part.str, currentEnv); return; }
-        for (const [value, env2] of evaluateTerm(part.term, currentEnv)) {
+        let defined = false;
+        for (const [value, env2] of evalLiteral({ ...part, captureFalse: true }, currentEnv)) {
+          defined = true;
           yield* build(index + 1, acc + (typeof value === 'string' ? value : textOf(value)), env2);
         }
+        if (!defined) yield* build(index + 1, acc + '<undefined>', currentEnv);
       }
       yield* build(0, '', env);
       return;
@@ -319,22 +324,12 @@ export function* evaluateTerm(term, env) {
 
 function* evaluateList(terms, env) {
   if (terms.length === 0) { yield [[], env]; return; }
-  const [first, ...rest] = terms;
-  for (const [value, env2] of evaluateTerm(first, env)) {
-    for (const [values, env3] of evaluateList(rest, env2)) {
-      yield [[value, ...values], env3];
-    }
-  }
-}
-
-function* evaluateCallArgs(terms, env) {
-  if (terms.length === 0) { yield [[], env]; return; }
   const bound = new Set(env.vars.keys());
   const ready = terms.findIndex((term) => termIO(term, bound).requires.size === 0);
   if (ready < 0) return;
   const rest = terms.filter((_, i) => i !== ready);
   for (const [value, env2] of evaluateTerm(terms[ready], env)) {
-    for (const [values, env3] of evaluateCallArgs(rest, env2)) {
+    for (const [values, env3] of evaluateList(rest, env2)) {
       yield [[...values.slice(0, ready), value, ...values.slice(ready)], env3];
     }
   }
@@ -356,28 +351,12 @@ function patternHasUnbound(term, env) {
   return found;
 }
 function* evaluateMember(term, env) {
-  const iterating = patternHasUnbound(term.key, env) || patternHasUnbound(term.value, env);
-  for (const [domain, env2] of evaluateTerm(term.domain, env)) {
-    const entries = entriesOf(domain);
-    if (iterating) {
-      if (!entries) continue;
-      for (const [k, v] of entries) {
-        for (const env3 of matchPattern(term.key, k, env2)) {
-          for (const env4 of matchPattern(term.value, v, env3)) yield [true, env4];
-        }
-      }
-    } else {
-      // Ground membership: a boolean result.
-      let found = false;
-      const valueTerms = term.key ? [term.key, term.value] : [term.value];
-      for (const [values, env3] of evaluateList(valueTerms, env2)) {
-        if (entries) {
-          found = entries.some(([k, v]) =>
-            term.key ? equal(k, values[0]) && equal(v, values[1]) : equal(v, values[0]));
-        }
-        yield [found, env3];
-      }
-    }
+  const terms = term.key ? [term.key, term.value, term.domain] : [term.value, term.domain];
+  for (const [values, next] of evaluateList(terms, env)) {
+    const entries = entriesOf(values.at(-1));
+    const found = entries?.some(([k, v]) =>
+      (!term.key || equal(k, values[0])) && equal(v, values.at(-2)));
+    yield [found ?? false, next];
   }
 }
 
@@ -398,7 +377,7 @@ export function* matchPattern(term, value, env) {
       return;
     }
     case 'object': {
-      if (!(value instanceof Obj)) return;
+      if (!(value instanceof Obj) || term.entries.length !== value.pairs.length) return;
       yield* matchObjectEntries(term.entries, value, env, new Set());
       return;
     }
@@ -445,18 +424,18 @@ export function* unifyTerms(a, b, env) {
     return;
   }
   if (a.kind === 'var' && !a.wildcard && !env.vars.has(a.name) && b.kind !== 'var') {
-    for (const [value, env2] of evaluateTerm(b, env)) yield env2.bind(a.name, value);
+    for (const [value, env2] of evaluateTerm(b, env)) yield* matchPattern(a, value, env2);
     return;
   }
   if (b.kind === 'var' && !b.wildcard && !env.vars.has(b.name) && a.kind !== 'var') {
-    for (const [value, env2] of evaluateTerm(a, env)) yield env2.bind(b.name, value);
+    for (const [value, env2] of evaluateTerm(a, env)) yield* matchPattern(b, value, env2);
     return;
   }
   if (b.kind === 'var' && env.vars.has(b.name)) {
     yield* matchPattern(a, env.vars.get(b.name), env);
     return;
   }
-  if (a.kind === 'array' && b.kind === 'array' && a.items.length === b.items.length) {
+  if (objectPairs(a, b) || (a.kind === 'array' && b.kind === 'array' && a.items.length === b.items.length)) {
     yield* unifyList(unifyPairs(a, b), env);
     return;
   }
@@ -493,15 +472,12 @@ function* unifyList(pairs, env) {
   }
 }
 function* unifyObjectPatterns(aEntries, bEntries, env) {
-  // Object unification is partial: the shorter side's entries must each
-  // match a distinct entry of the longer side.
-  const [short, long] = aEntries.length <= bEntries.length
-    ? [aEntries, bEntries] : [bEntries, aEntries];
-  if (short.length === 0) { yield env; return; }
-  const [[ak, av], ...aRest] = short;
-  for (let i = 0; i < long.length; i++) {
-    const [bk, bv] = long[i];
-    const bRest = long.filter((_, j) => j !== i);
+  if (aEntries.length !== bEntries.length) return;
+  if (aEntries.length === 0) { yield env; return; }
+  const [[ak, av], ...aRest] = aEntries;
+  for (let i = 0; i < bEntries.length; i++) {
+    const [bk, bv] = bEntries[i];
+    const bRest = bEntries.filter((_, j) => j !== i);
     for (const env2 of unifyTerms(ak, bk, env)) {
       for (const env3 of unifyTerms(av, bv, env2)) {
         yield* unifyObjectPatterns(aRest, bRest, env3);
@@ -519,7 +495,7 @@ function* evaluateCall(term, env) {
   const override = env.ctx.fnOverrides.get(overrideKey);
   const hasOutput = arity !== null && term.args.length === arity + 1;
   const inputTerms = hasOutput ? term.args.slice(0, arity) : term.args;
-  for (const [args, env2] of evaluateCallArgs(inputTerms, env)) {
+  for (const [args, env2] of evaluateList(inputTerms, env)) {
     if (override?.kind === 'value') {
       yield* yieldCallResult(term, override.value, env2, hasOutput);
       continue;
@@ -744,7 +720,9 @@ function overrideValue(ctx, node, baseValue, path, override) {
 function materialize(ctx, node, baseValue, path) {
   const override = ctx.overrides.get(pathKey(path));
   if (override) return overrideValue(ctx, node, baseValue, path, override);
-  const cacheKey = 'doc:' + pathKey(path);
+  // Building an ancestor requests only virtual children. A direct lookup
+  // of the same path must also include the base document.
+  const cacheKey = (baseValue === UNDEF ? 'virtual:' : 'doc:') + pathKey(path);
   if (ctx.cache.has(cacheKey)) return ctx.cache.get(cacheKey);
   let value;
   if (node?.ruleSet) {
@@ -755,7 +733,7 @@ function materialize(ctx, node, baseValue, path) {
     } else {
       const ruleValue = evalRuleSet(ctx, node.ruleSet);
       if (ruleValue === UNDEF) {
-        value = UNDEF;
+        value = mergeExtent(baseValue, childrenExtent(ctx, node, path));
       } else {
         value = mergeExtent(baseValue, ruleValue);
         const children = childrenExtent(ctx, node, path);

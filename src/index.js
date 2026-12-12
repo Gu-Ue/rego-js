@@ -1,14 +1,9 @@
 // Public API: rego({modules, data, input, query, strict}) and RegoError.
 //
-// Returns canonical JSON text of the result set: an array of rows sorted
-// canonically (by bindings, then expression values, in OPA order), each row
-//   {"expressions":[{"value":...,"text":...,"location":{"row":n,"column":n}}],
-//    "bindings":{...}}
-// An undefined query is "[]". Sets encode as arrays in OPA order. Objects
-// with all-string keys encode as JSON objects with sorted keys; other
-// objects encode as {"$object":[[key,value],...]} in OPA key order.
+// Rows are sorted by canonical JSON text, including repeated solutions.
+import { marshalJSON } from './builtins.js';
 import {
-  UNDEF, Obj, objOf, parseJSON, jsonTextOf, compare, RegoError,
+  UNDEF, Obj, objOf, parseJSON, compare, RegoError,
   parseErr, compileErr,
 } from './value.js';
 import { parseModule, parseQuery } from './parser.js';
@@ -57,13 +52,11 @@ export function rego(options = {}) {
       for (const { original, renamed } of program.queryVars) {
         if (env.vars.has(renamed)) bindings.push([original, env.vars.get(renamed)]);
       }
-      const expressions = program.query.map((lit, index) => ({
-        value: values.get(index),
-        text: lit.text,
-        row: lit.line,
-        column: lit.col,
-      }));
-      rows.push({ bindings: objOf(bindings), expressions });
+      const expressions = program.query.map((lit, index) =>
+        objOf([['text', lit.text], ['value', values.get(index)]]));
+      const fields = [['expressions', expressions]];
+      if (bindings.length) fields.push(['bindings', objOf(bindings)]);
+      rows.push(marshalJSON(objOf(fields), false));
     }
   } catch (e) {
     if (strict && ctx.builtinErrors.length > 0) throw ctx.builtinErrors[0];
@@ -71,23 +64,5 @@ export function rego(options = {}) {
   }
   if (strict && ctx.builtinErrors.length > 0) throw ctx.builtinErrors[0];
 
-  rows.sort((a, b) => {
-    const byBindings = compare(a.bindings, b.bindings);
-    if (byBindings !== 0) return byBindings;
-    return compare(
-      a.expressions.map((e) => e.value),
-      b.expressions.map((e) => e.value));
-  });
-  const rowTexts = [];
-  const seen = new Set();
-  for (const row of rows) {
-    const expressionsText = row.expressions.map((e) =>
-      '{"value":' + jsonTextOf(e.value) +
-      ',"text":' + JSON.stringify(e.text) +
-      ',"location":{"row":' + e.row + ',"column":' + e.column + '}}').join(',');
-    const text = '{"expressions":[' + expressionsText + '],"bindings":' +
-      jsonTextOf(row.bindings) + '}';
-    if (!seen.has(text)) { seen.add(text); rowTexts.push(text); }
-  }
-  return '[' + rowTexts.join(',') + ']';
+  return '[' + rows.sort(compare).join(',') + ']';
 }

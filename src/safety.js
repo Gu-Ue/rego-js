@@ -1,7 +1,6 @@
 // Safety analysis: which variables a literal requires bound and which it
 // binds, body reordering readiness, and unsafe-variable detection.
-import { unsafeErr } from './value.js';
-import { BUILTINS } from './builtins.js';
+import { unsafeErr, equal } from './value.js';
 
 // ---- variable collection -----------------------------------------------------
 export function collectPatternVars(term, into = []) {
@@ -35,7 +34,17 @@ export function patternVars(term, into = new Set()) {
   collectPatternVars(term).forEach((v) => into.add(v));
   return into;
 }
+export function objectPairs(lhs, rhs) {
+  return lhs.kind === 'object' && rhs.kind === 'object' &&
+    lhs.entries.length === rhs.entries.length && lhs.entries.every(([key], i) => {
+      const other = rhs.entries[i][0];
+      return key.kind === 'scalar' && other.kind === 'scalar' && equal(key.value, other.value);
+    });
+}
 export function unifyPairs(lhs, rhs) {
+  if (objectPairs(lhs, rhs)) {
+    return lhs.entries.flatMap(([, value], i) => unifyPairs(value, rhs.entries[i][1]));
+  }
   if (lhs.kind === 'array' && rhs.kind === 'array' && lhs.items.length === rhs.items.length) {
     return lhs.items.flatMap((item, i) => unifyPairs(item, rhs.items[i]));
   }
@@ -44,7 +53,7 @@ export function unifyPairs(lhs, rhs) {
 
 export function unifyPairReady(lhs, rhs, bound) {
   if (lhs.kind === 'var' && rhs.kind === 'var') {
-    return lhs.wildcard || rhs.wildcard || bound.has(lhs.name) || bound.has(rhs.name);
+    return bound.has(lhs.name) || bound.has(rhs.name);
   }
   return termIO({ kind: 'unify', lhs, rhs }, bound).requires.size === 0;
 }
@@ -76,7 +85,8 @@ export function termIO(term, bound) {
       const arity = term.arity ?? term.args.length;
       term.args.forEach((arg, i) => {
         if (i === arity && term.args.length === arity + 1) {
-          patternVars(arg).forEach((v) => { if (!bound.has(v)) binds.add(v); });
+          merge(patternSegmentIO(arg, bound));
+          patternVars(arg).forEach((v) => { if (!bound.has(v) && !requires.has(v)) binds.add(v); });
         } else merge(termIO(arg, bound));
       });
       break;
@@ -89,22 +99,18 @@ export function termIO(term, bound) {
       break;
     case 'member': {
       merge(termIO(term.domain, bound));
-      for (const pat of [term.key, term.value]) {
-        if (!pat) continue;
-        if (pat.kind === 'var' || pat.kind === 'array' || pat.kind === 'object') {
-          patternVars(pat).forEach((v) => { if (!bound.has(v)) binds.add(v); });
-        } else merge(termIO(pat, bound));
-      }
+      if (term.key) merge(termIO(term.key, bound));
+      merge(termIO(term.value, bound));
       break;
     }
     case 'template':
-      term.parts.forEach((p) => { if (p.term) merge(termIO(p.term, bound)); });
+      term.parts.forEach((p) => { if (p.term) merge(literalIO(p, bound)); });
       break;
     case 'compr':
       (term.capturedRenamed ?? []).forEach((v) => { if (!bound.has(v)) requires.add(v); });
       break;
     case 'unify': {
-      if (term.lhs.kind === 'array' && term.rhs.kind === 'array' &&
+      if (objectPairs(term.lhs, term.rhs) || term.lhs.kind === 'array' && term.rhs.kind === 'array' &&
           term.lhs.items.length === term.rhs.items.length) {
         const pairs = unifyPairs(term.lhs, term.rhs);
         const known = new Set(bound);
@@ -132,7 +138,7 @@ export function termIO(term, bound) {
           if (!node || typeof node !== 'object') return;
           if (Array.isArray(node)) { node.forEach(visit); return; }
           if (node.kind === 'var') { if (!node.wildcard && !bound.has(node.name)) bnd.add(node.name); return; }
-          if (node.kind === 'ref' || node.kind === 'call' || node.kind === 'compr' || node.kind === 'member') {
+          if (['ref', 'call', 'compr', 'member', 'set', 'template'].includes(node.kind)) {
             const io = termIO(node, bound);
             io.requires.forEach((v) => req.add(v));
             io.binds.forEach((v) => bnd.add(v));
@@ -149,10 +155,10 @@ export function termIO(term, bound) {
         // Ready only when at least one side is bound (see literalReady).
       } else if (term.lhs.kind === 'var') {
         merge(bound.has(term.lhs.name) && isPattern(term.rhs) ? patternIO(term.rhs) : termIO(term.rhs, bound));
-        if (!bound.has(term.lhs.name)) binds.add(term.lhs.name);
+        if (!bound.has(term.lhs.name) && !requires.has(term.lhs.name)) binds.add(term.lhs.name);
       } else if (term.rhs.kind === 'var') {
         merge(bound.has(term.rhs.name) && isPattern(term.lhs) ? patternIO(term.lhs) : termIO(term.lhs, bound));
-        if (!bound.has(term.rhs.name)) binds.add(term.rhs.name);
+        if (!bound.has(term.rhs.name) && !requires.has(term.rhs.name)) binds.add(term.rhs.name);
       } else if (isPattern(term.lhs) && isPattern(term.rhs)) {
         merge(patternIO(term.lhs));
         merge(patternIO(term.rhs));
@@ -214,10 +220,13 @@ export function literalIO(lit, bound) {
   } else {
     merge(termIO(lit.term, bound));
   }
+  // Replacements run before the literal, so its outputs cannot supply them.
   for (const modifier of lit.with ?? []) {
-    if (modifier.value) merge(termIO(modifier.value, bound));
+    if (!modifier.value) continue;
+    const io = termIO(modifier.value, bound);
+    io.binds.forEach((v) => requires.delete(v));
+    merge(io);
   }
-  binds.forEach((v) => requires.delete(v));
   return { requires, binds };
 }
 

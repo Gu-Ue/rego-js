@@ -1,8 +1,8 @@
 // Compilation: imports, the rule tree, local renaming (shadowing),
 // name resolution, declaration checks, safety, and recursion detection.
 import {
-  UNDEF, Num, objOf, setOf, keyOf,
-  compileErr, typeErr, unsafeErr, err,
+  UNDEF, Num, objOf, setOf, keyOf, compare, typeName,
+  compileErr, typeErr, unsafeErr, err, parseErr,
 } from './value.js';
 import { BUILTINS } from './builtins.js';
 import './builtins2.js';
@@ -97,11 +97,21 @@ class Scope {
       capturedRenamed: opts.capturedRenamed ?? new Set(),
     });
   }
+  // A nested closure can be the only place this scope reads an outer name.
+  inheritCaptures(names) {
+    if (!this.localizeUnknown) return;
+    for (const renamed of names) {
+      const name = renamed.split('#')[0];
+      if (this.inheritedMap.get(name) === renamed || (name === renamed && this.captureNames.has(name))) {
+        this.capturedRenamed.add(renamed);
+      }
+    }
+  }
   resolveVarName(name, pattern) {
     if (this.map.has(name)) {
       const renamed = this.map.get(name);
       if (this.pendingDeclarations.has(name) && !this.declaredHere.has(name) &&
-          !pattern && !this.localizeUnknown) {
+          !pattern) {
         // Direct required use before the declaration takes effect: it
         // refers to an outer binding (or is a referenced-above error).
         this.usedHere.add(name);
@@ -122,6 +132,9 @@ class Scope {
     return name;
   }
   declare(name, what) {
+    if (this.ctx.package.length && (name === 'input' || name === 'data')) {
+      throw compileErr(`variables must not shadow ${name} (use a different variable name)`);
+    }
     if (this.declaredHere.has(name)) {
       throw compileErr(`var ${name} declared above`);
     }
@@ -152,11 +165,15 @@ function transformPattern(term, scope) {
   return transformTerm(term, scope);
 }
 
+function refParts(term, name) {
+  return term?.kind === 'ref' ? [term.head.name, ...term.path.map((seg) => seg.value)] : name.split('.');
+}
+
 function resolveCallTarget(term, scope) {
   const { ctx } = scope;
   const name = term.fnName;
   if (!name) throw typeErr('undefined function');
-  const parts = name.split('.');
+  const parts = refParts(term.fnTerm, name);
   const head = parts[0];
   if (scope.map.has(head)) throw typeErr(`undefined function ${name}`);
   if (head === 'data') return { kind: 'function', path: parts.slice(1) };
@@ -179,6 +196,26 @@ export function callArity(target, program) {
   const set = program.ruleSets.get(pathKey(target.path));
   if (set && set.kind === 'function') return set.arity;
   return null;
+}
+
+// Sets and object keys are visited in AST order, before their values are known.
+const termOrder = ['scalar', 'var', 'ref', 'array', 'object', 'set', 'compr', 'call', 'template', 'member'];
+function compareTerms(a, b) {
+  if (a.kind !== b.kind) return termOrder.indexOf(a.kind) - termOrder.indexOf(b.kind);
+  if (a.kind === 'scalar') return compare(a.value, b.value);
+  if (a.kind === 'var') return compare(a.name, b.name);
+  if (a.kind === 'ref') return compareTerms(a.head, b.head) || compareTermLists(a.path, b.path);
+  if (a.items) return compareTermLists(a.items, b.items);
+  if (a.entries) return compareTermLists(a.entries.flat(), b.entries.flat());
+  if (a.args) return compare(a.fnName, b.fnName) || compareTermLists(a.args, b.args);
+  return 0;
+}
+function compareTermLists(a, b) {
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    const order = compareTerms(a[i], b[i]);
+    if (order) return order;
+  }
+  return a.length - b.length;
 }
 
 function transformTerm(term, scope) {
@@ -228,22 +265,22 @@ function transformTerm(term, scope) {
       return { kind: 'ref', head, path };
     }
     case 'call': {
+      if ((term.fnName === 'internal.member_2' || term.fnName === 'internal.member_3') &&
+          term.args.length === Number(term.fnName.at(-1))) {
+        const args = term.args.map((arg) => transformTerm(arg, scope));
+        return { kind: 'member', key: args.length === 3 ? args[0] : null, value: args.at(-2), domain: args.at(-1) };
+      }
       const target = resolveCallTarget(term, scope);
       const arity = callArity(target, scope.ctx.program);
       if (arity !== null && arity !== Infinity &&
           term.args.length !== arity && term.args.length !== arity + 1) {
         throw typeErr(`${term.fnName}: arity mismatch`);
       }
-      const args = term.args.map((arg, i) => {
-        if (arity !== null && arity !== Infinity && term.args.length === arity + 1 && i === arity) {
-          return transformPattern(arg, scope);
-        }
-        return transformTerm(arg, scope);
-      });
+      const args = term.args.map((arg) => transformTerm(arg, scope));
       return { ...term, fnTerm: null, args, target, arity: arity === Infinity ? null : arity };
     }
     case 'array': return { ...term, items: term.items.map((t) => transformTerm(t, scope)) };
-    case 'set': return { ...term, items: term.items.map((t) => transformTerm(t, scope)) };
+    case 'set': return { ...term, items: term.items.map((t) => transformTerm(t, scope)).sort(compareTerms) };
     case 'object': {
       const entries = [];
       const literalKeys = new Map();
@@ -262,13 +299,14 @@ function transformTerm(term, scope) {
           entries.push(entry);
         }
       }
-      return { ...term, entries: entries.map(([key, value]) => [transformTerm(key, scope), transformTerm(value, scope)]) };
+      return { ...term, entries: entries.map(([key, value]) => [transformTerm(key, scope), transformTerm(value, scope)])
+        .sort(([a], [b]) => compareTerms(a, b)) };
     }
     case 'member':
       return {
         ...term,
-        key: term.key ? transformPattern(term.key, scope) : null,
-        value: transformPattern(term.value, scope),
+        key: term.key ? transformTerm(term.key, scope) : null,
+        value: transformTerm(term.value, scope),
         domain: transformTerm(term.domain, scope),
       };
     case 'unify':
@@ -278,7 +316,7 @@ function transformTerm(term, scope) {
     case 'template':
       return {
         ...term,
-        parts: term.parts.map((p) => (p.str !== undefined ? p : { term: transformTerm(p.term, scope) })),
+        parts: term.parts.map((p) => (p.str !== undefined ? p : transformLiteral(p, scope))),
       };
     case 'compr': {
       const captured = new Set();
@@ -289,12 +327,9 @@ function transformTerm(term, scope) {
       if (term.term) out.term = transformTerm(term.term, child);
       if (term.key) out.key = transformTerm(term.key, child);
       if (term.value) out.value = transformTerm(term.value, child);
+      scope.inheritCaptures(captured);
       captured.forEach((name) => bound.add(name));
-      for (const output of [out.term, out.key, out.value].filter(Boolean)) {
-        for (const name of termIO(output, bound).requires) {
-          throw unsafeErr(`var ${name.split('#')[0]} is unsafe`);
-        }
-      }
+      checkHeadSafety([out.term, out.key, out.value], bound);
       return out;
     }
     default:
@@ -302,13 +337,17 @@ function transformTerm(term, scope) {
   }
 }
 
+function assignmentVars(term) {
+  if (term.kind === 'var') return term.wildcard ? [] : [term.name];
+  if (term.kind === 'array') return term.items.flatMap(assignmentVars);
+  if (term.kind === 'object') return [...term.entries].sort(([a], [b]) => compareTerms(a, b))
+    .flatMap(([, value]) => assignmentVars(value));
+  throw compileErr('cannot assign to ' + (term.kind === 'scalar' ? typeName(term.value) : term.kind));
+}
+
 function transformAssign(term, scope) {
   const rhs = transformTerm(term.rhs, scope);
-  const vars = collectPatternVars(term.lhs);
-  if (term.lhs.kind !== 'var' && term.lhs.kind !== 'array' && term.lhs.kind !== 'object') {
-    throw compileErr(':= expects a variable or pattern on the left');
-  }
-  for (const name of vars) scope.declare(name, 'assign');
+  for (const name of assignmentVars(term.lhs)) scope.declare(name, 'assign');
   const lhs = transformPattern(term.lhs, scope);
   return { ...term, lhs, rhs };
 }
@@ -332,7 +371,7 @@ function resolveWithTarget(parts, scope) {
 function withValueFunction(term, scope) {
   const name = refName(term);
   if (!name) return null;
-  const parts = name.split('.');
+  const parts = refParts(term, name);
   const { ctx } = scope;
   if (scope.map.has(parts[0])) return null;
   if (parts[0] === 'data') {
@@ -362,7 +401,7 @@ function transformLiteral(lit, scope) {
   } else if (lit.kind === 'someIn') {
     out.domain = transformTerm(lit.domain, scope);
     const vars = [...collectPatternVars(lit.key), ...collectPatternVars(lit.value)];
-    for (const name of vars) scope.declare(name, 'some in');
+    for (const name of new Set(vars)) scope.declare(name, 'some in');
     out.key = lit.key ? transformPattern(lit.key, scope) : null;
     out.value = transformPattern(lit.value, scope);
   } else if (lit.kind === 'every') {
@@ -395,6 +434,7 @@ function transformLiteral(lit, scope) {
   } else {
     out.term = transformTerm(lit.term, scope);
   }
+  if (out.capturedRenamed) scope.inheritCaptures(out.capturedRenamed);
   for (const modifier of lit.with) {
     const target = resolveWithTarget(modifier.target, scope);
     const valueFunction = withValueFunction(modifier.value, scope);
@@ -419,13 +459,18 @@ function transformLiteral(lit, scope) {
 
 function transformBody(body, scope) {
   body.forEach((lit, index) => {
+    const call = lit.term;
+    if (call?.kind === 'call' && ['eq', 'assign'].includes(call.fnName) && call.args.length === 2 &&
+        !scope.ctx.siblings.has(call.fnName) && !scope.ctx.imports.has(call.fnName)) {
+      lit.term = { kind: call.fnName === 'eq' ? 'unify' : 'assign', lhs: call.args[0], rhs: call.args[1] };
+    }
     if (lit.negated) return;
     let names = [];
     if (lit.kind === 'some') names = lit.vars;
     else if (lit.kind === 'someIn') {
       names = [...collectPatternVars(lit.key), ...collectPatternVars(lit.value)];
     } else if (lit.kind === 'expr' && lit.term.kind === 'assign') {
-      names = collectPatternVars(lit.term.lhs);
+      names = assignmentVars(lit.term.lhs);
     }
     for (const name of names) {
       if (scope.declaredHere.has(name) || scope.pendingDeclarations.has(name)) continue;
@@ -437,13 +482,23 @@ function transformBody(body, scope) {
     }
   });
   const perLiteral = body.map((lit) => shallowNames(lit));
-  return body.map((lit, i) => {
+  const result = body.map((lit, i) => {
     scope.otherNames = new Set();
     perLiteral.forEach((names, j) => {
       if (j !== i) names.forEach((n) => scope.otherNames.add(n));
     });
     return transformLiteral(lit, scope);
   });
+  for (const lit of result) {
+    if (lit.kind !== 'some') continue;
+    for (const name of lit.renamedVars) {
+      if (!result.some((other) => other !== lit && (shallowNames(other).has(name) ||
+          other.capturedRenamed?.has(name)))) {
+        throw compileErr(`declared var ${name.split('#')[0]} unused`);
+      }
+    }
+  }
+  return result;
 }
 
 // ---- program assembly ------------------------------------------------------------
@@ -462,12 +517,23 @@ function moduleContext(mod, program, siblingsByPackage) {
   return {
     package: mod.package,
     imports,
-    siblings: siblingsByPackage.get(mod.package.join('.')) ?? new Set(),
+    siblings: siblingsByPackage.get(pathKey(mod.package)) ?? new Set(),
     program,
   };
 }
 
+// Ref indices produced by an earlier head segment are in scope for its value.
+function checkHeadSafety(terms, bound) {
+  for (const term of terms) {
+    if (!term) continue;
+    const io = termIO(term, bound);
+    for (const name of io.requires) throw unsafeErr(`var ${name.split('#')[0]} is unsafe`);
+    io.binds.forEach((name) => bound.add(name));
+  }
+}
+
 function prepareRule(rule, ctx, program) {
+  if (['input', 'data'].includes(rule.name)) throw compileErr('rules must not shadow ' + rule.name);
   // Determine kind and placement.
   const segments = [{ kind: 'scalar', value: rule.name }, ...rule.path];
   const ground = segments.map((segment) => groundValue(segment));
@@ -496,7 +562,7 @@ function prepareRule(rule, ctx, program) {
     restSegments = segments.slice(prefixLength);
   }
   if (rule.else && kind !== 'complete' && kind !== 'function') {
-    throw compileErr('else is only allowed on complete rules and functions');
+    throw parseErr('else is only allowed on complete rules and functions');
   }
   if (rule.default && kind !== 'complete' && kind !== 'function') {
     throw compileErr('default is only allowed on complete rules and functions');
@@ -510,7 +576,8 @@ function prepareRule(rule, ctx, program) {
       args = r.args.map((arg) => {
         const vars = collectPatternVars(arg);
         for (const name of vars) {
-          if (scope.map.has(name)) throw compileErr(`arg var ${name} declared above`);
+          if (['input', 'data'].includes(name)) throw compileErr('args must not shadow ' + name);
+          if (scope.map.has(name)) continue;
           scope.map.set(name, fresh(name));
           scope.declaredHere.add(name);
         }
@@ -530,15 +597,7 @@ function prepareRule(rule, ctx, program) {
     const bound = checkBodySafety(body, initialBound);
     checkNestedSafety(body);
     if (value) checkNestedSafety(value);
-    // Head variables must be bound by the body (or arguments).
-    const headTerms = [value, contains, key, ...rest].filter(Boolean);
-    for (const term of headTerms) {
-      for (const name of termIO(term, bound).requires) {
-        if (!bound.has(name) && !initialBound.has(name)) {
-          throw unsafeErr(`var ${name.split('#')[0]} is unsafe`);
-        }
-      }
-    }
+    checkHeadSafety([key, ...rest, value, contains], bound);
     return {
       body, value, contains, key, rest, args,
       line: r.line, module: r.module, text: r.text,
@@ -563,7 +622,7 @@ export function compileProgram(modules, queryBody) {
   const program = { modules, ruleSets: new Map(), tree: null, query: null, queryVars: [] };
   const siblingsByPackage = new Map();
   for (const mod of modules) {
-    const key = mod.package.join('.');
+    const key = pathKey(mod.package);
     if (!siblingsByPackage.has(key)) siblingsByPackage.set(key, new Set());
     for (const rule of mod.rules) siblingsByPackage.get(key).add(rule.name);
   }
@@ -659,6 +718,12 @@ export function compileProgram(modules, queryBody) {
         throw compileErr('with keyword cannot partially replace virtual document(s)');
       }
     }
+    if (node.kind === 'ref' && node.head.name === 'data' && node.path.every((s) => s.kind === 'scalar')) {
+      const path = node.path.map((s) => s.value);
+      if (program.ruleSets.get(pathKey(path))?.kind === 'function') {
+        throw typeErr(`undefined ref: data.${path.join('.')}`);
+      }
+    }
     if (node.kind === 'call' && node.target?.kind === 'function') {
       const set = program.ruleSets.get(pathKey(node.target.path));
       if (!set || set.kind !== 'function') {
@@ -677,6 +742,8 @@ export function compileProgram(modules, queryBody) {
     annotate(rule.body);
     annotate(rule.value);
     annotate(rule.contains);
+    annotate(rule.key);
+    annotate(rule.rest);
     rule.elseChain.forEach((e) => { annotate(e.body); annotate(e.value); });
   });
 

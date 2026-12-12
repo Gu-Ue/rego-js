@@ -6,7 +6,7 @@ import {
   Num, Obj, SetV, UNDEF, objOf, setOf, emptyObj, emptySet, typeName, keyOf,
   equal, compare, textOf, quoteString, codePoints,
   addNums, mulNums, divNums, remNums, isIntegerNum, numToBigInt, numToFloat,
-  numFromFloat, numFromBigInt, truncNum, floorNum, ceilNum, decimalOf,
+  numFromBigInt, truncNum, floorNum, ceilNum, decimalOf,
   lookupValue, entriesOf, parseJSON, utf8Encode, builtinErr, evalTypeErr,
 } from './value.js';
 
@@ -119,8 +119,13 @@ bits2('bits.and', (a, b) => a & b);
 bits2('bits.or', (a, b) => a | b);
 bits2('bits.xor', (a, b) => a ^ b);
 def('bits.negate', 1, (args) => numOf(~needInt('bits.negate', args, 0)));
-bits2('bits.lsh', (a, b) => { if (b < 0n || b > 100000n) throw builtinErr('bits.lsh: shift out of range'); return a << b; });
-bits2('bits.rsh', (a, b) => { if (b < 0n || b > 100000n) throw builtinErr('bits.rsh: shift out of range'); return a >> b; });
+for (const name of ['bits.lsh', 'bits.rsh']) {
+  bits2(name, (a, b) => {
+    if (b < 0n) throw evalTypeErr(name + ': operand 2 must be an unsigned integer number but got a negative integer');
+    if (b > 100000n) throw builtinErr(name + ': shift out of range');
+    return name === 'bits.lsh' ? a << b : a >> b;
+  });
+}
 
 // ---- collections -------------------------------------------------------------
 def('count', 1, (args) => {
@@ -197,15 +202,13 @@ def('or', 2, (args) => {
   return setOf([...a.elems, ...b.elems]);
 });
 def('intersection', 1, (args) => {
-  const xs = need('intersection', args, 0, ['array', 'set']);
-  const sets = Array.isArray(xs) ? xs : xs.elems;
+  const sets = need('intersection', args, 0, 'set').elems;
   for (const s of sets) if (!(s instanceof SetV)) throw operandError('intersection', 0, 'set of sets', s);
   if (sets.length === 0) return emptySet();
   return setOf(sets[0].elems.filter((e) => sets.every((s) => s.keys.has(keyOf(e)))));
 });
 def('union', 1, (args) => {
-  const xs = need('union', args, 0, ['array', 'set']);
-  const sets = Array.isArray(xs) ? xs : xs.elems;
+  const sets = need('union', args, 0, 'set').elems;
   const out = [];
   for (const s of sets) {
     if (!(s instanceof SetV)) throw operandError('union', 0, 'set of sets', s);
@@ -301,6 +304,8 @@ for (const [name, t] of [
 def('type_name', 1, ([v]) => typeName(v));
 
 // ---- strings -----------------------------------------------------------------
+def('internal.template_string', 1, (args) => needArr('internal.template_string', args, 0)
+  .map((item) => typeof item === 'string' ? item : textOf(item)).join(''));
 def('concat', 2, (args) => {
   const delim = needStr('concat', args, 0);
   const xs = need('concat', args, 1, ['array', 'set']);
@@ -316,34 +321,25 @@ def('split', 2, (args) => {
 def('strings.split_n', 3, (args) => {
   const s = needStr('strings.split_n', args, 0), d = needStr('strings.split_n', args, 1);
   const n = Number(needInt('strings.split_n', args, 2));
-  if (n < 0) return def0Split(s, d);
-  if (n === 0) return [];
-  if (d === '') {
-    const cps = codePoints(s);
-    if (cps.length <= n) return cps;
-    return [...cps.slice(0, n - 1), cps.slice(n - 1).join('')];
-  }
-  const out = [];
-  let rest = s;
-  while (out.length < n - 1) {
-    const at = rest.indexOf(d);
-    if (at < 0) break;
-    out.push(rest.slice(0, at));
-    rest = rest.slice(at + d.length);
-  }
-  out.push(rest);
-  return out;
+  const parts = d === '' ? codePoints(s) : s.split(d);
+  return n < 0 ? parts.slice(n) : parts.slice(0, n);
 });
-function def0Split(s, d) { return d === '' ? codePoints(s) : s.split(d); }
 def('startswith', 2, (args) => needStr('startswith', args, 0).startsWith(needStr('startswith', args, 1)));
 def('endswith', 2, (args) => needStr('endswith', args, 0).endsWith(needStr('endswith', args, 1)));
 function anyMatch(name, check) {
   def(name, 2, (args) => {
-    const s = needStr(name, args, 0);
-    const xs = need(name, args, 1, ['array', 'set']);
-    const items = Array.isArray(xs) ? xs : xs.elems;
-    for (const el of items) if (typeof el !== 'string') throw operandError(name, 1, 'array of strings', el);
-    return items.some((p) => check(s, p));
+    const [strings, patterns] = args.map((_, i) => {
+      const value = need(name, args, i, ['string', 'set', 'array']);
+      if (typeof value === 'string') return [value];
+      const items = value instanceof SetV ? value.elems : value;
+      for (const item of items) {
+        if (typeof item === 'string') continue;
+        const type = typeName(value);
+        throw evalTypeErr(`${name}: operand ${i + 1} must be ${type} of strings but got ${type} containing ${typeName(item)}`);
+      }
+      return items;
+    });
+    return strings.some((s) => patterns.some((p) => check(s, p)));
   });
 }
 anyMatch('strings.any_prefix_match', (s, p) => s.startsWith(p));
@@ -381,8 +377,13 @@ def('indexof_n', 2, (args) => {
   }
   return out;
 });
-def('lower', 1, (args) => needStr('lower', args, 0).toLowerCase());
-def('upper', 1, (args) => needStr('upper', args, 0).toUpperCase());
+// Go maps one rune at a time, without contextual forms or expansions.
+def('lower', 1, (args) => codePoints(needStr('lower', args, 0))
+  .map((ch) => ch === 'İ' ? 'i' : ch.toLowerCase()).join(''));
+def('upper', 1, (args) => codePoints(needStr('upper', args, 0)).map((ch) => {
+  const upper = ch.toUpperCase();
+  return codePoints(upper).length === 1 ? upper : ch;
+}).join(''));
 def('strings.reverse', 1, (args) => codePoints(needStr('strings.reverse', args, 0)).reverse().join(''));
 const trimChars = (s, cutset, left, right) => {
   const set = new Set(codePoints(cutset));
@@ -403,36 +404,38 @@ def('trim_suffix', 2, (args) => {
   const s = needStr('trim_suffix', args, 0), p = needStr('trim_suffix', args, 1);
   return p !== '' && s.endsWith(p) ? s.slice(0, s.length - p.length) : s;
 });
-def('trim_space', 1, (args) => needStr('trim_space', args, 0).replace(/^[\s\u0085\u00a0]+|[\s\u0085\u00a0]+$/g, ''));
+def('trim_space', 1, (args) => needStr('trim_space', args, 0).replace(/^\p{White_Space}+|\p{White_Space}+$/gu, ''));
 def('replace', 3, (args) => {
   const s = needStr('replace', args, 0), from = needStr('replace', args, 1), to = needStr('replace', args, 2);
-  if (from === '') return to + codePoints(s).join(to) + to;
+  if (from === '') return s === '' ? to : to + codePoints(s).join(to) + to;
   return s.split(from).join(to);
 });
 def('strings.replace_n', 2, (args) => {
   const map = needObj('strings.replace_n', args, 0);
-  let s = needStr('strings.replace_n', args, 1);
-  const pairs = map.pairs.map(([k, v]) => {
-    if (typeof k !== 'string' || typeof v !== 'string') {
-      throw operandError('strings.replace_n', 0, 'object of strings', k);
-    }
-    return [k, v];
-  }).filter(([k]) => k !== '').sort((a, b) => b[0].length - a[0].length);
-  let out = '';
+  const s = needStr('strings.replace_n', args, 1);
+  for (const [key, value] of map.pairs) {
+    if (typeof key === 'string' && typeof value === 'string') continue;
+    const part = typeof key !== 'string' ? 'key' : 'value';
+    throw evalTypeErr(`strings.replace_n: operand 1 non-string ${part} found in pattern object`);
+  }
+  const pairs = map.pairs.filter(([k]) => k !== '');
+  const empty = map.map.get(keyOf(''))?.[1] ?? '';
+  let out = empty;
   let i = 0;
   while (i < s.length) {
     const hit = pairs.find(([k]) => s.startsWith(k, i));
     if (hit) { out += hit[1]; i += hit[0].length; }
     else { const ch = String.fromCodePoint(s.codePointAt(i)); out += ch; i += ch.length; }
+    out += empty;
   }
   return out;
 });
 def('substring', 3, (args) => {
   const s = needStr('substring', args, 0);
-  let start = Number(needInt('substring', args, 1));
+  const start = Number(needInt('substring', args, 1));
   const length = Number(needInt('substring', args, 2));
   const cps = codePoints(s);
-  if (start < 0) start = 0;
+  if (start < 0) throw builtinErr('substring: negative offset');
   if (start > cps.length) return '';
   if (length < 0) return cps.slice(start).join('');
   return cps.slice(start, start + length).join('');
@@ -440,6 +443,26 @@ def('substring', 3, (args) => {
 
 // sprintf: common Go verbs %v %d %s %q %f %e %g %t %x %X %o %b %c %%,
 // flags - + space 0 #, width, precision, and %[n] argument indexes.
+function formatFloat(x, verb, precision) {
+  const p = precision ?? 6;
+  if (verb === 'f') {
+    const fixed = x.toFixed(Math.min(p, 100));
+    // At an exact half, toFixed rounds up while Go rounds to even.
+    const tie = x * 2 ** p % 1 === 0.5;
+    const rounded = tie && /[13579]$/.test(fixed)
+      ? fixed.slice(0, -1) + (Number(fixed.at(-1)) - 1) : fixed;
+    return rounded + '0'.repeat(Math.max(0, p - 100));
+  }
+  const general = verb === 'g' || verb === 'G';
+  const digits = general ? Math.max(1, precision ?? 6) - 1 : p;
+  const [mantissa, exponent] = x.toExponential(general && precision === null ? undefined : Math.min(digits, 100)).split('e');
+  const exp = Number(exponent);
+  if (general && exp >= -4 && exp < (precision === null ? 6 : digits + 1)) {
+    return String(Number(mantissa + 'e' + exponent));
+  }
+  const body = general ? String(Number(mantissa)) : mantissa;
+  return body + 'e' + (exp < 0 ? '-' : '+') + String(Math.abs(exp)).padStart(2, '0');
+}
 def('sprintf', 2, (args) => {
   const format = needStr('sprintf', args, 0);
   const values = needArr('sprintf', args, 1);
@@ -480,7 +503,7 @@ def('sprintf', 2, (args) => {
     argIndex = explicit !== null ? explicit + 1 : argIndex + 1;
     if (value === undefined) { out += `%!${verb}(MISSING)`; continue; }
     const left = flags.includes('-');
-    const zero = flags.includes('0') && !left;
+    const zero = flags.includes('0') && !left && !(precision !== null && 'dxXob'.includes(verb));
     let body, sign = '';
     const signed = (text, negative) => {
       sign = negative ? '-' : flags.includes('+') ? '+' : flags.includes(' ') ? ' ' : '';
@@ -494,7 +517,7 @@ def('sprintf', 2, (args) => {
       body = typeof value === 'string' ? value : textOf(value);
       if (precision !== null) body = codePoints(body).slice(0, precision).join('');
     } else if (verb === 'q') {
-      body = typeof value === 'string' ? quoteString(value) : textOf(value);
+      body = typeof value === 'string' ? quoteString(codePoints(value).slice(0, precision ?? undefined).join('')) : textOf(value);
     } else if (verb === 't') {
       body = typeof value === 'boolean' ? String(value) : textOf(value);
     } else if ((verb === 'x' || verb === 'X') && typeof value === 'string') {
@@ -506,27 +529,26 @@ def('sprintf', 2, (args) => {
     } else if ('dxXobc'.includes(verb)) {
       if (!(value instanceof Num)) { body = `%!${verb}(${typeName(value)}=${textOf(value)})`; }
       else if (verb === 'c') {
-        body = String.fromCodePoint(Number(numToBigInt(truncNum(value))) & 0x10ffff);
+        const cp = Number(numToBigInt(truncNum(value)));
+        body = cp < 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) ? '�' : String.fromCodePoint(cp);
       } else {
         const n = numToBigInt(truncNum(value));
         const base = verb === 'd' ? 10 : verb === 'o' ? 8 : verb === 'b' ? 2 : 16;
         let digits = (n < 0n ? -n : n).toString(base);
         if (verb === 'X') digits = digits.toUpperCase();
+        if (precision === 0 && n === 0n) { out += ' '.repeat(width); continue; }
         if (precision !== null) digits = digits.padStart(precision, '0');
         if (flags.includes('#') && verb === 'x') digits = '0x' + digits;
         if (flags.includes('#') && verb === 'X') digits = '0X' + digits;
-        if (flags.includes('#') && verb === 'o') digits = '0o' + digits;
+        if (flags.includes('#') && verb === 'o' && !digits.startsWith('0')) digits = '0' + digits;
+        if (flags.includes('#') && verb === 'b') digits = '0b' + digits;
         body = signed(digits, n < 0n);
       }
     } else if ('feEgG'.includes(verb)) {
       if (!(value instanceof Num)) body = `%!${verb}(${typeName(value)}=${textOf(value)})`;
       else {
         const x = numToFloat(value);
-        const prec = precision !== null ? precision : 6;
-        let text;
-        if (verb === 'f') text = Math.abs(x).toFixed(prec);
-        else if (verb === 'e' || verb === 'E') text = Math.abs(x).toExponential(prec);
-        else text = String(Math.abs(x));
+        let text = formatFloat(Math.abs(x), verb, precision);
         if (verb === 'E' || verb === 'G') text = text.toUpperCase();
         body = signed(text, x < 0 || Object.is(x, -0));
       }
@@ -547,9 +569,10 @@ export function marshalJSON(v, htmlEscape = true) {
   if (typeof v === 'boolean') return String(v);
   if (v instanceof Num) return v.text;
   if (typeof v === 'string') {
-    let s = JSON.stringify(v);
-    if (htmlEscape) s = s.replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026');
-    return s;
+    const s = JSON.stringify(v);
+    if (!htmlEscape) return s;
+    return s.replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')
+      .replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026');
   }
   if (Array.isArray(v)) return '[' + v.map((el) => marshalJSON(el, htmlEscape)).join(',') + ']';
   if (v instanceof SetV) return '[' + v.elems.map((el) => marshalJSON(el, htmlEscape)).join(',') + ']';
@@ -618,7 +641,7 @@ def('json.pointer_escape', 1, (args) => needStr('json.pointer_escape', args, 0)
 
 export function parseJSONPath(name, path) {
   if (typeof path === 'string') {
-    return path === '' ? [] : path.replace(/^\/+/, '').split('/')
+    return path === '' ? [] : path.replace(/^\//, '').split('/')
       .map((segment) => segment.replace(/~1/g, '/').replace(/~0/g, '~'));
   }
   if (Array.isArray(path)) return path;

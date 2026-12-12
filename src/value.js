@@ -187,7 +187,11 @@ export class SetV {
 }
 export function objOf(pairs) {
   const m = new Map();
-  for (const [k, v] of pairs) m.set(keyOf(k), [k, v]); // later wins
+  for (const [k, v] of pairs) {
+    const id = keyOf(k);
+    if (m.has(id)) m.get(id)[1] = v;
+    else m.set(id, [k, v]);
+  }
   const sorted = [...m.values()].sort((a, b) => compare(a[0], b[0]));
   return new Obj(sorted);
 }
@@ -304,8 +308,14 @@ export function quoteString(s) {
     else if (ch === '\n') out += '\\n';
     else if (ch === '\r') out += '\\r';
     else if (ch === '\t') out += '\\t';
+    else if (c === 7) out += '\\a';
+    else if (c === 8) out += '\\b';
+    else if (c === 11) out += '\\v';
+    else if (c === 12) out += '\\f';
     else if (c < 0x20 || c === 0x7f) out += '\\x' + c.toString(16).padStart(2, '0');
-    else out += ch;
+    else if (c > 0x7f && !/[\p{L}\p{M}\p{N}\p{P}\p{S}]/u.test(ch)) {
+      out += c <= 0xffff ? '\\u' + c.toString(16).padStart(4, '0') : '\\U' + c.toString(16).padStart(8, '0');
+    } else out += ch;
   }
   return out + '"';
 }
@@ -426,25 +436,6 @@ export function parseJSON(text, checkNumberRange = true) {
   return v;
 }
 
-// Canonical JSON text of a value for the result set: sets become arrays in
-// OPA order; an object whose keys are all strings becomes a JSON object with
-// sorted keys; any other object becomes {"$object":[[key,value],...]}.
-export function jsonTextOf(v) {
-  if (v === null) return 'null';
-  if (typeof v === 'boolean') return String(v);
-  if (v instanceof Num) return v.text;
-  if (typeof v === 'string') return JSON.stringify(v);
-  if (Array.isArray(v)) return '[' + v.map(jsonTextOf).join(',') + ']';
-  if (v instanceof SetV) return '[' + v.elems.map(jsonTextOf).join(',') + ']';
-  if (v instanceof Obj) {
-    if (v.pairs.every(([k]) => typeof k === 'string')) {
-      return '{' + v.pairs.map(([k, val]) => JSON.stringify(k) + ':' + jsonTextOf(val)).join(',') + '}';
-    }
-    return '{"$object":[' + v.pairs.map(([k, val]) => '[' + jsonTextOf(k) + ',' + jsonTextOf(val) + ']').join(',') + ']}';
-  }
-  throw new Error('jsonTextOf: not a value');
-}
-
 // UTF-8 encode/decode by hand (no host codecs in src/).
 export function utf8Encode(s) {
   const bytes = [];
@@ -469,14 +460,14 @@ export function utf8Decode(bytes) {
     else if ((b & 0xf0) === 0xe0) { c = b & 15; len = 3; }
     else if ((b & 0xf8) === 0xf0) { c = b & 7; len = 4; }
     else { out += '�'; i++; continue; }
-    if (i + len > bytes.length) { out += '�'; break; }
+    if (i + len > bytes.length) { out += '�'; i++; continue; }
     let ok = true;
     for (let j = 1; j < len; j++) {
       const cb = bytes[i + j];
       if ((cb & 0xc0) !== 0x80) { ok = false; break; }
       c = (c << 6) | (cb & 63);
     }
-    if (!ok || c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff)) { out += '�'; i++; continue; }
+    if (!ok || c < [0, 0, 0x80, 0x800, 0x10000][len] || c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff)) { out += '�'; i++; continue; }
     out += String.fromCodePoint(c);
     i += len;
   }

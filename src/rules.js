@@ -4,7 +4,7 @@
 import {
   UNDEF, objOf, setOf, keyOf, equal, lookupValue, textOf, conflictErr, err,
 } from './value.js';
-import { pathKey, ruleLocation } from './compile.js';
+import { pathKey, nodeKey, ruleLocation } from './compile.js';
 import { Env, evalBody, evaluateTerm, matchPattern } from './eval.js';
 
 // ---- rules ---------------------------------------------------------------------------
@@ -41,10 +41,13 @@ function* ruleValues(ctx, rule, argValues = null) {
     const values = [];
     let env = new Env(ctx);
     let matched = [env];
+    const templates = [];
     if (argValues !== null) {
       matched = [];
+      link.args.forEach((arg, i) => { if (arg.kind === 'template') templates.push(i); });
       const matchArgs = (index, current) => {
         if (index === link.args.length) { matched.push(current); return; }
+        if (link.args[index].kind === 'template') return matchArgs(index + 1, current);
         for (const env2 of matchPattern(link.args[index], argValues[index], current)) {
           matchArgs(index + 1, env2);
         }
@@ -53,6 +56,7 @@ function* ruleValues(ctx, rule, argValues = null) {
     }
     for (const startEnv of matched) {
       for (const bodyEnv of evalBody(link.body, startEnv)) {
+        if (templates.some((i) => matchPattern(link.args[i], argValues[i], bodyEnv).next().done)) continue;
         const valueTerm = link.value ?? { kind: 'scalar', value: true };
         for (const [value] of evaluateTerm(valueTerm, bodyEnv)) values.push({ value, rule: link });
       }
@@ -170,19 +174,24 @@ function evalRefRule(ctx, set, soughtKey = UNDEF) {
     }
   }
   if (!any) return set.rules.some((rule) => rule.key) ? objOf([]) : UNDEF;
-  const convert = (node) => {
+  const convert = (node, ground) => {
     if (node.children.size > 0) {
       if (node.leafValues.length || node.leafSet.length) throw conflictErr('object keys must be unique');
-      return objOf([...node.children.values()].map((child) => [child.key, convert(child)]));
+      return objOf([...node.children.values()].map((child) => [child.key, convert(child, ground?.children.get(nodeKey(child.key)))]));
     }
-    if (node.leafSet.length > 0) return setOf(node.leafSet);
+    if (node.leafSet.length > 0) {
+      if (node.leafValues.length) throw conflictErr('object keys must be unique');
+      return setOf(node.leafSet);
+    }
+    if (ground?.children.size) throw conflictErr('object keys must be unique');
     const distinct = distinctValues(node.leafValues);
     if (distinct.length > 1) {
       throw conflictErr('object keys must be unique');
     }
     return distinct[0];
   };
-  return convert(rootNode);
+  const ground = set.path.reduce((node, key) => node.children.get(nodeKey(key)), ctx.program.tree);
+  return convert(rootNode, ground);
 }
 export function callFunction(set, args, ctx) {
   if (ctx.depth > 1000) throw err('rego_recursion_error', 'evaluation depth exceeded');

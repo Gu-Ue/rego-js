@@ -45,7 +45,7 @@ function decodeString(raw, line, col) {
 
 // Scan a template string starting at text[start] === '$'.
 // Returns {parts: [{str} | {expr: sourceText}], end} where end is past the quote.
-// $"...{expr}..." with {{ and }} as literal braces; $`...` raw multiline.
+// $"...{expr}..." with \{ as a literal brace; $`...` raw multiline.
 function scanTemplate(text, start, line, col) {
   const quote = text[start + 1];
   const raw = quote === '`';
@@ -58,16 +58,17 @@ function scanTemplate(text, start, line, col) {
     const ch = text[i];
     if (ch === quote) { i++; break; }
     if (!raw && ch === '\n') throw parseErr(`unterminated template string at ${line}:${col}`);
+    if (ch === '\\' && text[i + 1] === '{') { buf += '{'; i += 2; continue; }
     if (!raw && ch === '\\') {
       // decode one escape by reusing string decoding on a fragment
       let j = i + 1;
       if (text[j] === 'u') j += 5; else j += 1;
+      if (/^\\u[dD][89aAbB][0-9a-fA-F]{2}\\u[dD][c-fC-F]/.test(text.slice(i, i+12))) j += 6;
       buf += decodeString('"' + text.slice(i, j) + '"', line, col);
       i = j;
       continue;
     }
     if (ch === '{') {
-      if (text[i + 1] === '{') { buf += '{'; i += 2; continue; }
       flush();
       // scan the expression with brace depth, skipping strings/raw strings
       let depth = 1;
@@ -90,7 +91,6 @@ function scanTemplate(text, start, line, col) {
       i = j + 1;
       continue;
     }
-    if (ch === '}' && text[i + 1] === '}') { buf += '}'; i += 2; continue; }
     buf += ch;
     i++;
   }
@@ -132,7 +132,7 @@ export function tokenize(text) {
       const m = /^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?/.exec(text.slice(i));
       i += m[0].length;
       // A number directly followed by a letter/dot-digit is a parse error in OPA.
-      if (i < text.length && /[A-Za-z_]/.test(text[i])) {
+      if (/^0[0-9]/.test(m[0]) || (i < text.length && /[A-Za-z_]/.test(text[i]))) {
         throw parseErr(`illegal number format at ${tokLine}:${tokCol}`);
       }
       push('number', new Num(ch === '.' ? '0' + m[0] : m[0]), start, tokLine, tokCol);

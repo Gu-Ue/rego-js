@@ -99,7 +99,7 @@ check('iterate set', () => assert.deepEqual(binds('x := {3, 1, 2}[_]'), [{ x: 1 
 check('empty set literal', () => assert.deepEqual(one('x := set()').x, []));
 check('empty object literal', () => assert.deepEqual(one('x := {}').x, {}));
 check('object non-string keys encoding', () => {
-  assert.deepEqual(one('x := {1: "a", true: "b"}').x, { $object: [[true, 'b'], [1, 'a']] });
+  assert.deepEqual(one('x := {1: "a", true: "b"}').x, { true: 'b', 1: 'a' });
 });
 check('nested collection equality', () => assert.equal(val('{"a": {1, 2}} == {"a": {2, 1}}'), true));
 check('object duplicate key same value', () => assert.deepEqual(one('x := {"a": 1, "a": 1}').x, { a: 1 }));
@@ -115,8 +115,8 @@ check('unify destructure array', () => assert.deepEqual(one('[x, [y, z]] = [1, [
 check('unify destructure object', () => assert.deepEqual(one('{"a": x, "b": [y]} = {"a": 1, "b": [2]}'), { x: 1, y: 2 }));
 check('unify repeated var match', () => assert.deepEqual(one('[x, x] = [3, 3]'), { x: 3 }));
 check('unify repeated var mismatch', () => undef('[x, x] = [3, 4]'));
-check('unify object var key', () => assert.deepEqual(binds('{k: v} = {"a": 1, "b": 2}'),
-  [{ k: 'a', v: 1 }, { k: 'b', v: 2 }]));
+check('unify object key bound by iteration', () =>
+  assert.deepEqual(binds('some k in ["a", "b"]; {k:v} = {k: {"a":1,"b":2}[k]}'), [{ k: 'a', v: 1 }, { k: 'b', v: 2 }]));
 check('assign destructure', () => assert.deepEqual(one('[x, y] := [1, 2]'), { x: 1, y: 2 }));
 check('assign object destructure', () => assert.deepEqual(one('{"a": x} := {"a": 9}'), { x: 9 }));
 check('unify both patterns', () => assert.deepEqual(one('[x, 2] = [1, y]'), { x: 1, y: 2 }));
@@ -130,8 +130,8 @@ check('unsafe var comparison', () => errCode('x == 1', 'rego_unsafe_var_error'))
 check('unsafe var alone', () => errCode('x', 'rego_unsafe_var_error'));
 
 // ---- membership, some, every, not -------------------------------------------------
-check('in array binds', () => assert.deepEqual(binds('x in [2, 1]'), [{ x: 1 }, { x: 2 }]));
-check('in object k v', () => assert.deepEqual(binds('k, v in {"a": 1}'), [{ k: 'a', v: 1 }]));
+check('some in array binds', () => assert.deepEqual(binds('some x in [2, 1]'), [{ x: 1 }, { x: 2 }]));
+check('some in object k v', () => assert.deepEqual(binds('some k, v in {"a": 1}'), [{ k: 'a', v: 1 }]));
 check('in set ground true', () => assert.equal(val('2 in {1, 2}'), true));
 check('in ground false captured as a query value', () => assert.equal(val('3 in [1, 2]'), false));
 check('in assigned boolean', () => assert.equal(one('x := 3 in [1, 2]').x, false));
@@ -275,7 +275,7 @@ check('partial object lookup avoids other conflict', () => {
 });
 check('ref head rule', () => {
   const m = 'package test\np[x].q := x * 2 if { some x in [1, 2] }';
-  assert.deepEqual(modVal(m, 'data.test.p'), { $object: [[1, { q: 2 }], [2, { q: 4 }]] });
+  assert.deepEqual(modVal(m, 'data.test.p'), { 1: { q: 2 }, 2: { q: 4 } });
 });
 check('ref head contains', () => {
   const m = 'package test\na.b contains x if { some x in [1, 2] }';
@@ -397,7 +397,7 @@ check('unicode string count', () => assert.equal(one('x := count("a😀b")').x, 
 check('template string', () => assert.equal(one('name := "zi"; x := $"hello {name}!"').x, 'hello zi!'));
 check('template expr', () => assert.equal(one('x := $"sum={1 + 2}"').x, 'sum=3'));
 check('template collection', () => assert.equal(one('x := $"v={[1, "a"]}"').x, 'v=[1, "a"]'));
-check('template literal braces', () => assert.equal(one('x := $"{{x}}"').x, '{x}'));
+check('template literal braces', () => assert.equal(one('x := $"\\{x}"').x, '{x}'));
 check('comments', () => assert.equal(one('x := 1 # comment\ny := x + 1').y, 2));
 
 // ---- builtins: collections ---------------------------------------------------------------------------
@@ -440,7 +440,7 @@ check('min empty undefined', () => undef('x := min(set())'));
 // ---- builtins: strings --------------------------------------------------------------------------------
 const stringCases = [
   ['concat("-", ["a", "b"])', 'a-b'], ['split("a,b,c", ",")', ['a', 'b', 'c']],
-  ['strings.split_n("a,b,c", ",", 2)', ['a', 'b,c']],
+  ['strings.split_n("a,b,c", ",", 2)', ['a', 'b']],
   ['startswith("hello", "he")', true], ['endswith("hello", "lo")', true],
   ['strings.any_prefix_match("hello", ["x", "he"])', true],
   ['strings.any_suffix_match("hello", ["x", "lo"])', true],
@@ -493,7 +493,7 @@ check('graph.reachable', () => {
 });
 check('graph.reachable_paths', () => {
   const paths = one('x := graph.reachable_paths({"a": {"b"}, "b": set()}, {"a"})').x;
-  assert.deepEqual(paths, [['a'], ['a', 'b']]);
+  assert.deepEqual(paths, [['a', 'b']]);
 });
 
 // ---- builtins: encoding, regex, glob, semver, units, net --------------------------------------------------
@@ -534,7 +534,7 @@ const wideCases = [
   ['crypto.md5("abc")', '900150983cd24fb0d6963f7d28e17f72'],
   ['crypto.sha1("abc")', 'a9993e364706816aba3e25717850c26c9cd0d89d'],
   ['crypto.sha256("abc")', 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'],
-  ['crypto.hmac.sha256("key", "The quick brown fox jumps over the lazy dog")',
+  ['crypto.hmac.sha256("The quick brown fox jumps over the lazy dog", "key")',
     'f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8'],
   ['crypto.hmac.equal("a", "a")', true],
   ['time.parse_rfc3339_ns("1970-01-01T00:00:01Z")', 1000000000],
@@ -548,7 +548,7 @@ for (const [expr, expected] of wideCases) {
 check('uri.parse', () => {
   const parsed = one('x := uri.parse("https://example.com:8080/a?b=1#frag")').x;
   assert.equal(parsed.scheme, 'https');
-  assert.equal(parsed.host, 'example.com');
+  assert.equal(parsed.hostname, 'example.com');
   assert.equal(parsed.port, '8080');
   assert.equal(parsed.path, '/a');
 });
@@ -563,8 +563,8 @@ check('io.jwt.decode and verify_hs256', () => {
   const decoded = one(`x := io.jwt.decode("${token}")`).x;
   assert.equal(decoded[0].alg, 'HS256');
   assert.equal(decoded[1].sub, '1');
-  const verified = one(`x := io.jwt.verify_hs256("secret", "${token}")`).x;
-  assert.equal(typeof verified[0], 'boolean');
+  const verified = one(`x := io.jwt.verify_hs256("${token}", "secret")`).x;
+  assert.equal(verified, false);
 });
 
 // ---- builtin errors strict vs non-strict ---------------------------------------------------------------------
@@ -592,9 +592,9 @@ check('data exact number', () => {
 });
 check('result row shape', () => {
   const row = rows('x := 1')[0];
-  assert.deepEqual(Object.keys(row), ['expressions', 'bindings']);
+  assert.deepEqual(Object.keys(row), ['bindings', 'expressions']);
   assert.equal(row.expressions[0].text, 'x := 1');
-  assert.deepEqual(row.expressions[0].location, { row: 1, column: 1 });
+  assert.deepEqual(row.expressions[0], { text: 'x := 1', value: true });
 });
 check('empty query one row', () => assert.equal(rows('').length, 1));
 check('false expression captured alone and filtered in a body', () => {
@@ -968,7 +968,7 @@ check('composite object keys support refs and semantic equality', () => {
   assert.equal(val('{[1]: {true}} == {[1e0]: {true}}'), true);
 });
 check('literal duplicate keys take the last value and retain the first spelling', () => {
-  assert.ok(rego({ query: 'x := {1.0: "first", 1: "last"}' }).includes('[1.0,"last"]'));
+  assert.ok(rego({ query: 'x := {1.0: "first", 1: "last"}' }).includes('"1.0":"last"'));
 });
 check('object keys that collide only during evaluation still conflict', () => {
   errCode('k := "a"; x := {k: 1, "a": 2}', 'eval_conflict_error');
@@ -1020,6 +1020,378 @@ check('json patch missing values and missing remove paths are undefined', () => 
 check('json patch accepts path arrays to locate a set member', () => {
   assert.deepEqual(one('x := json.patch({"s":{1,2}}, [{"op":"remove","path":["s",1]}])').x, { s: [2] });
 });
+
+// Second review. Expected values from the campaign design and public examples.
+const examples = (cases) => {
+  for (const [query, expected, opts] of cases) {
+    check(query, () => assert.deepEqual(val(query, opts), expected));
+  }
+};
+examples([
+  ['strings.split_n("a.b.c", ".", -2)', ['b', 'c']],
+  ['strings.split_n("😀ab", "", 1)', ['😀']],
+  ['strings.any_prefix_match(["abc","def"], "de")', true],
+  ['strings.any_suffix_match({"abc","def"}, {"bc"})', true],
+  ['strings.replace_n({"foo":"B","f":"A"}, "foo")', 'Aoo'],
+  ['strings.replace_n({"":"-","é":"e"}, "aéb")', '-a-e-b-'],
+  ['replace("", "", "-")', '-'],
+  ['lower("İΟΣ")', 'iοσ'],
+  ['upper("straße")', 'STRAßE'],
+  ['trim_space("\uFEFFa\u0085")', '\uFEFFa'],
+  ['sprintf("%c", [128512])', '😀'],
+  ['sprintf("%#o/%#b", [8, 5])', '010/0b101'],
+  ['sprintf("%.2e", [12.5])', '1.25e+01'],
+  ['sprintf("%.2q", ["a😀z"])', '"a😀"'],
+  ['json.marshal("\u2028\u2029")', '"\\u2028\\u2029"'],
+  ['graph.reachable({}, ["absent"])', []],
+  ['graph.reachable_paths({}, ["absent"])', []],
+  ['graph.reachable_paths({"a":["b","c"],"b":[],"c":[]}, ["a"])', [['a','b'],['a','c']]],
+]);
+const builtinFailure = (query, code = 'eval_builtin_error', input) => {
+  check(query + ' non-strict', () => undef(query, { input }));
+  check(query + ' strict', () => errCode(query, code, { input, strict: true }));
+};
+builtinFailure('substring("abc", -1, 2)');
+builtinFailure('bits.lsh(7,-1)', 'eval_type_error');
+builtinFailure('bits.rsh(7,-1)', 'eval_type_error');
+
+check('canonical result omits empty bindings and locations', () =>
+  assert.equal(rego({query: 'false'}), '[{"expressions":[{"text":"false","value":false}]}]'));
+check('canonical result keeps repeated solutions sorted by row text', () =>
+  assert.deepEqual(binds('x := [2,10,2][_]'), [{x:10},{x:2},{x:2}]));
+check('composite keys are JSON text, sorted after conversion', () =>
+  assert.equal(rego({query: '{[1]:2, 10:3, 2:4}'}),
+    '[{"expressions":[{"text":"{[1]:2, 10:3, 2:4}","value":{"10":3,"2":4,"[1]":2}}]}]'));
+check('set terms prefer literals over refs', () =>
+  assert.match(rego({query:'{input, 1}', input:'1.0'}), /"value":\[1\]/));
+check('set terms order refs by path before deduplication', () =>
+  assert.match(rego({query:'{input.z, input.a}', input:'{"a":1.0,"z":1}'}), /"value":\[1.0\]/));
+check('object terms evaluate keys in term order', () =>
+  assert.throws(() => rows('{"z": 1/0, "a": 1%0}', {strict:true}), /rem:/));
+check('adjacent query literals', () => assert.deepEqual(one('x := 1 y := 2'), {x:1,y:2}));
+check('adjacent rules', () => assert.deepEqual(modVal('package p\na := 1 b := 2', 'data.p'), {a:1,b:2}));
+check('minus on next line', () => assert.equal(one('x := 9\n- 4').x, 5));
+check('consecutive bracket import segments', () =>
+  assert.equal(modVal('package p\nimport input["a"]["b"] as c\nv := c','data.p.v',{input:'{"a":{"b":5}}'}),5));
+for (const q of ['01', '-01', 'true;', 'true;;false']) {
+  check('invalid syntax ' + q, () => errCode(q,'rego_parse_error'));
+}
+for (const q of ['[a,1] := [2,1]', '{"v": [null]} := {"v":[null]}', '[x,input.a] := [1,2]']) {
+  check('invalid target ' + q, () => errCode(q, 'rego_compile_error'));
+}
+for (const q of ['input := 3','data := 3']) {
+  check('reserved local ' + q, () => errCode('true','rego_compile_error',{modules:['package p\nr if { '+q+' }']}));
+}
+check('query can declare document names', () => assert.deepEqual(one('input := 1; data := 2'), {input:1,data:2}));
+
+for (const query of ['x = x + 1', 'x = [x]', 'n = count([n])', '{"a": x} = {"a": y}',
+  'x in [1,2]', 'k,v in {"a":1}', 'not x in [1,2]', 'count([], x + 1)']) {
+  check('unsafe ' + query, () => errCode(query, 'rego_unsafe_var_error'));
+}
+check('membership with an iterated operand returns booleans', () =>
+  assert.deepEqual(one('r := [input[i] in {1} | i = [0,1][_]]', {input:'[1,2]'}).r, [true,false]));
+check('membership respects undefined document operands', () => undef('input in [1]'));
+check('membership can consume an index bound later', () =>
+  assert.deepEqual(binds('x in [2,2]; x = 2'), [{x:2}]));
+check('object unification waits for its later pair', () =>
+  assert.deepEqual(one('{"a": x, "b": y} = {"b": 4, "a": y}'), {x:4,y:4}));
+check('objects must have equal key sets', () => undef('{"a":x} = input',{input:'{"a":1,"b":2}'}));
+check('array elements consume indices bound later in the array', () =>
+  assert.deepEqual(binds('x := [i, input[i]]',{input:'[7,8]'}), [{i:0,x:[0,7]},{i:1,x:[1,8]}]));
+check('a ref index cannot overwrite its own unification constraint', () =>
+  assert.deepEqual(binds('i = input[i]', {input:'[9,1,0]'}), [{i:1}]));
+check('nested comprehensions propagate outer requirements', () =>
+  assert.deepEqual(one('r := [[n | true] | true]; n = 2'), {n:2,r:[[2]]}));
+check('nested every propagates captures', () =>
+  undef('every a in [1] { every b in [1] { a+b < n } }; n = 1'));
+check('negated unification never binds the outer variable', () =>
+  assert.deepEqual(one('not x = 1; x = 3'), {x:3}));
+check('some inside a comprehension shadows an outer name', () =>
+  assert.deepEqual(one('x := 7; r := [x | some x; x = 1]'), {x:7,r:[1]}));
+check('repeated local in some-in pattern constrains the match', () =>
+  assert.deepEqual(binds('some [x,x] in [[1,2],[3,3]]'), [{x:3}]));
+check('every on an undefined domain is undefined', () => undef('every x in input { true }'));
+check('unused some declaration is an error', () => errCode('some x; true', 'rego_compile_error'));
+check('assignment after a nested local read is invalid', () =>
+  errCode('[x | x == 3; x := 3]', 'rego_compile_error'));
+check('partial object remains visible when a dynamic sibling has no matches', () =>
+  assert.deepEqual(modVal('package p\nr[k].x := 1 if k := input.missing\nr.b := 2','data.p.r'), {b:2}));
+check('extending an object-valued ref head is a conflict', () =>
+  errCode('data.p.r','eval_conflict_error',{modules:['package p\nr[k].x := {"a":1} if k := "b"\nr.b.x.y := 2']}));
+check('general ref head cannot mix scalar and set leaves', () =>
+  errCode('data.p.r','eval_conflict_error',{modules:['package p\nr[k].x := 1 if k := "b"\nr[k].x contains 2 if k := "b"']}));
+check('with replaces base data even under an existing package', () =>
+  assert.deepEqual(modVal('package p\nv := 2','data.p with data.p.a as 4',{data:'{"p":{"a":3}}'}),{v:2,a:4}));
+check('overriding base data preserves non-string object keys', () =>
+  assert.equal(val('data.m[true] with data.m as {true: 7}'),7));
+check('a function used as a document is a type error', () =>
+  errCode('data.p.f', 'rego_type_error', {modules:['package p\nf(x) := x']}));
+check('a call in a dynamic head must be defined', () =>
+  errCode('true','rego_type_error',{modules:['package p\nr[data.p.missing(1)] := 3']}));
+check('default and else respect false values', () =>
+  assert.equal(modVal('package p\ndefault r := 1\nr := false if true else := 2','data.p.r'), false));
+
+examples([
+  ['units.parse("500m")', 0.5],
+  ['units.parse("-3.5E2m")', -0.35],
+  ['units.parse_bytes(".5KB")', 500],
+  ['units.parse_bytes("\\"10TiB\\"")',10995116277760],
+  ['units.parse("1Pi")',1125899906842624],
+  ['units.parse_bytes("1e-2KB")',10],
+  ['units.parse("1e30000") > 0',true],
+  ['units.parse_bytes("10EiB") == 11529215046068469760',true],
+  ['semver.is_valid("1.0.0-rc.01")',false],
+  ['semver.is_valid("1.0.0+a..b")',false],
+  ['semver.is_valid(input)',false,{input:'1'}],
+  ['semver.compare("1.2.3+01","1.2.3+02")',0],
+  ['net.cidr_contains_matches(["10.0.0.0/8"], ["10.1.2.3","1.1.1.1"])',[[0,0]]],
+  ['net.cidr_contains_matches({"n":["10.0.0.0/8",1]}, "10.0.0.0/24")',[['n','10.0.0.0/24']]],
+  ['net.cidr_contains_matches("10.0.0.0/8", {["10.0.0.1",42]})',[['10.0.0.0/8',['10.0.0.1',42]]]],
+  ['net.cidr_is_valid("fe80::1%eth0/64")', false],
+  ['net.cidr_is_valid("1.2.3.4::1/64")',false],
+  ['net.cidr_merge(["::ffff:10.0.0.0/104","11.0.0.0/8"])',['10.0.0.0/7']],
+  ['net.cidr_merge(["192.0.2.112","192.0.3.99"])',['192.0.2.0/23']],
+  ['net.cidr_contains("10.0.0.0/8","::ffff:10.0.0.1")',true],
+]);
+builtinFailure('units.parse("1 K")');
+builtinFailure('units.parse_bytes(" 1KiB")');
+builtinFailure('semver.compare("1.2.3","1.2.3-01")');
+builtinFailure('net.cidr_contains_matches(["10.0.0.0/8"],[[]])');
+for (const [query, message] of [
+  ['units.parse("1e999999")',/exponent too large/],
+  ['units.parse_bytes("foo")', /no byte amount provided/],
+  ['units.parse("0.0.0")', /could not parse amount/],
+  ['net.cidr_intersects("10.0.0.1/32","1.2.3.4")', /invalid CIDR address: 1.2.3.4/],
+  ['net.cidr_merge(["::1"])', /needs prefix length/],
+]) check(query + ' error detail', () => assert.throws(() => rows(query,{strict:true}), message));
+
+examples([
+  ['crypto.hmac.md5("foo","bar")', '31b6db9e5eb4addb42f1a6ca07367adc'],
+  ['crypto.hmac.sha1("foo","bar")', '85d155c55ed286a300bd1cf124de08d87e914f3a'],
+  ['io.jwt.decode("e30.e30.AQID")', [{}, {}, '010203']],
+  ['io.jwt.decode("eyJjdHkiOiJKV1QifQ.ImUzMC5lMzAuQVFJRCI.")', [{},{},'010203']],
+  ['base64.is_valid("====")',false],
+  ['base64.decode("YQ==\\n")','a'],
+  ['hex.decode("c080")','��'],
+  ['hex.decode("f09f")','��'],
+  ['urlquery.decode("😀+%2B")', '😀 +'],
+  ['urlquery.encode_object({"p":{"y","x"}})', 'p=x&p=y'],
+  ['urlquery.decode_object("&&a=1&&")', {a:['1']}],
+  ['uri.parse("https://[::1]:123/a%2Fb?q=1#top")',
+    {scheme:'https',hostname:'::1',port:'123',path:'/a/b',raw_path:'/a%2Fb',raw_query:'q=1',fragment:'top'}],
+  ['uri.parse("relative/a%21")',{path:'relative/a!',raw_path:'relative/a!'}],
+  ['uri.parse("mailto:a@b")',{scheme:'mailto'}],
+  ['uri.parse("")',{}],
+  ['uri.is_valid("http://[bad")',false],
+  ['uri.is_valid("http://a<b@example.org")',false],
+  ['uri.is_valid("http://example.org:abc")',false],
+  ['uri.is_valid("http://ex%61mple.org")',false],
+  ['uri.is_valid("/bad%zz")',false],
+]);
+builtinFailure('base64.decode("YQ")');
+builtinFailure('urlquery.decode_object("b=2;a=1")');
+builtinFailure('io.jwt.decode("e30.e30.!!!")');
+builtinFailure('io.jwt.decode("eyJlbmMiOiJhIn0.e30.")');
+check('JWT retains integer precision', () =>
+  assert.match(rego({query:'io.jwt.decode("e30.eyJuIjo5MDA3MTk5MjU0NzQwOTkzfQ.")'}), /"n":9007199254740993/));
+check('malformed JWT error', () => assert.throws(() => val('io.jwt.verify_hs256("a.b","key")',{strict:true}),/3 sections/));
+check('bad hex identifies the invalid byte', () =>
+  assert.throws(() => val('hex.decode("1g")',{strict:true}), /invalid byte: U\+0067/));
+check('verify HS256', () => assert.equal(val('io.jwt.verify_hs256("eyJhbGciOiJIUzI1NiJ9.e30.HPEtGdBfCLlAOYpKodUOLixujC6D_LKfrEy4mmfQ3Ok","test")'), true));
+check('verify HS384', () => assert.equal(val('io.jwt.verify_hs384("eyJhbGciOiJIUzM4NCJ9.e30.5owEhXPQ-IAhEEEjrCqwRNHEwGvxSeI0opHV1Gf4AS4Zx4EbDZh9M_x1TLo3ld7B","test")'), true));
+check('verify HS512', () => assert.equal(val('io.jwt.verify_hs512("eyJhbGciOiJIUzUxMiJ9.e30.QKQHcQB5MamBt7S-EHiMoMWiz6dpeIXZtFYmahudEtm49Ec45sPbV5hOaqxlnokL8ZLHQ5PS9vd07AZ3jampQg","test")'), true));
+
+examples([
+  ['uri.is_valid("")',false],
+  ['time.parse_duration_ns("1w2d3h")',788400000000000],
+  ['time.parse_duration_ns("1y")',31536000000000000],
+  ['time.parse_duration_ns("+.5s")',500000000],
+  ['time.parse_duration_ns("2μs")',2000],
+  ['time.weekday([0,"UTC"])','Thursday'],
+  ['time.date([-1,""])',[1969,12,31]],
+  ['time.clock([-1,"UTC"])',[23,59,59]],
+  ['time.add_date(0,0,1,0)',2678400000000000],
+  ['time.diff(1000000000,0)',[0,0,0,0,0,1]],
+  ['time.diff(0, time.parse_rfc3339_ns("1971-03-04T05:06:07Z"))',[1,2,3,5,6,7]],
+  ['time.parse_ns("2006-01-02","1970-01-02")',86400000000000],
+  ['time.parse_ns("RFC822Z","02 Jun 17 19:00 -0700")',1496455200000000000],
+  ['time.parse_ns("01/02 03:04:05PM \'06 -0700","06/02 07:00:00PM \'17 -0700")',1496455200000000000],
+  ['time.parse_ns("RFC3339","1970-01-01T00:00:00.000000001Z")',1],
+  ['time.format(0)','1970-01-01T00:00:00Z'],
+  ['time.format([-1,"UTC","RFC3339Nano"])','1969-12-31T23:59:59.999999999Z'],
+  ['time.format([100000000,"","Mon, 02 Jan 2006 15:04:05.000 -0700"])','Thu, 01 Jan 1970 00:00:00.100 +0000'],
+  ['time.parse_rfc3339_ns("1970-01-01T00:00:00,1Z")',100000000],
+]);
+for (const query of [
+  'time.parse_duration_ns("")', 'time.parse_duration_ns("9223372036854775808ns")',
+  'time.parse_rfc3339_ns("2023-02-29T00:00:00Z")', 'time.parse_rfc3339_ns("1970-01-01T24:00:00Z")',
+  'time.parse_rfc3339_ns("2262-04-11T23:47:16.854775808Z")',
+  'time.parse_rfc3339_ns("1677-09-21T00:12:43.145224191Z")',
+  'time.add_date(-9223372036854775808,0,0,-1)', 'time.clock(9223372036854775808)',
+  'time.parse_ns("2006-01-02T15:04:05.000Z07:00","2000-01-01T00:00:00.1Z")',
+]) builtinFailure(query);
+
+examples([
+  ['$"foo {input.no} {false} {null}"', 'foo <undefined> false null'],
+  ['$"{{42}} {{}} {{"a": 1}}"','{42} {} {"a": 1}'],
+  ['$"{{x | some x in [3,1]}}"','{1, 3}'],
+  ['$"\\{1} {2}"','{1} 2'],
+  ['$"{input.a with input as {"a":42}} {input.a}"','42 <undefined>'],
+  ['$"{input with input as false}"','false'],
+  ['$"\\uD83D\\uDE00"', '😀'],
+  ['data.p.f("hello!")', 7, {modules:['package p\nf($"{x}!") := 7 if x = "hello"']}],
+  ['data.p.v',true,{modules:['package p\nv if {x:x | some x in [1]}']}],
+  ['regex.globs_match("a.a.[0-9]+z",".b.b23*4z")',true],
+  ['regex.globs_match("a.*z","a[0-9]+z")',true],
+  ['regex.globs_match("foo","foobar")',false],
+  ['regex.globs_match("[a-z]+","[0-9]*")',false],
+  ['regex.globs_match("[a-z]*","[0-9]*")',true],
+  ['regex.globs_match("[a-z]+\\\\[[0-9]+\\\\]","foo\\\\[1\\\\]")',true],
+  ['regex.split("", "a😀")',['a','😀']],
+  ['glob.match("a{b,c}?", null, "ac😀")',true],
+]);
+builtinFailure('regex.globs_match("pqrs]", "[a-b]+")');
+builtinFailure('glob.match("[abc",null,"a")');
+builtinFailure('json.patch({"a":1},[{"op":"test","path":"/a","value":2}])');
+check('JSON patch preserves empty object keys within paths', () =>
+  assert.deepEqual(val('json.patch({"":{"a":1}},[{"op":"replace","path":"//a","value":2}])'), {'':{a:2}}));
+
+// Interactions between safety, output patterns, and document caches.
+check('reading data does not hide base siblings in a subsequent package lookup', () =>
+  assert.deepEqual(one('a := data; b := data.p', {modules:['package p\nr := 1'],data:'{"p":{"s":2}}'}).b,{r:1,s:2}));
+check('reading a nested extent after its ancestor retains base keys', () =>
+  assert.deepEqual(one('a := data.p; b := data.p.q', {modules:['package p.q\nr := 1'],data:'{"p":{"q":{"s":2}}}'}).b,{r:1,s:2}));
+check('unification reorders an input needed before a call output', () =>
+  assert.deepEqual(one('count([n],n); n = 1'), {n:1}));
+check('a call cannot produce its own input', () => errCode('count([n],n)', 'rego_unsafe_var_error'));
+check('a call output can check an input ref', () => undef('count([1],input)', {input:'2'}));
+check('a call output checks a sibling rule', () =>
+  undef('data.p.r', {modules:['package p\nn := 3\nr if count([],n)']}));
+check('a set pattern cannot generate a variable', () =>
+  errCode('{x} = input','rego_unsafe_var_error',{input:'[1]'}));
+check('negation with a captured index waits for a binding', () =>
+  assert.deepEqual(one('not input[x]; x = 1',{input:'[true,false]'}),{x:1}));
+check('with requires its replacement before evaluating the literal', () =>
+  assert.deepEqual(one('x = input with input as x; x = 1'), {x:1}));
+check('unsafe with dependency cycle', () => errCode('x = input with input as x','rego_unsafe_var_error'));
+check('with input can replace a scalar root with an object', () =>
+  assert.deepEqual(val('input with input.a as 1',{input:'3'}), {a:1}));
+check('function reference through a bracketed package name', () =>
+  assert.equal(modVal('package p["name.with.dot"]\nf(x) := x','data.p["name.with.dot"].f(2)'),2));
+check('reserved root cannot be a function parameter', () =>
+  errCode('true','rego_compile_error',{modules:['package p\nf(input) := 1']}));
+check('input cannot be a rule name', () =>
+  errCode('true','rego_compile_error',{modules:['package p\ninput := 1']}));
+check('else cannot follow a partial object', () =>
+  errCode('true','rego_parse_error',{modules:['package p\nr[k] := 1 if k := "a" else := 2']}));
+check('default cannot have a body', () =>
+  errCode('true','rego_parse_error',{modules:['package p\ndefault r := 1 if true']}));
+check('bare rule names require a body or value', () =>
+  errCode('true','rego_parse_error',{modules:['package p\nr']}));
+check('legacy partial set requires contains', () =>
+  errCode('true','rego_parse_error',{modules:['package p\nr[1]']}));
+check('legacy partial set with if becomes an object', () =>
+  assert.deepEqual(modVal('package p\nr[k] if k = "a"', 'data.p.r'), {a:true}));
+check('rule shorthand remains legal', () =>
+  assert.deepEqual(modVal('package p\nf(x)\ndefault a\nb if {}\nc := f(1)','data.p'), {a:true,b:true,c:true}));
+check('empty comprehension body is a parse error', () => errCode('[1 | ]','rego_parse_error'));
+check('empty every needs a body', () => errCode('every x in [1] {}','rego_parse_error'));
+check('no negated output capture', () => errCode('not count([],n)','rego_unsafe_var_error'));
+check('strict builtin errors in templates surface', () =>
+  errCode('$"{1/0}"','eval_builtin_error',{strict:true}));
+check('first strict failure survives with replacements', () =>
+  assert.throws(() => rows('v := 1/input with input as 0',{strict:true}),/div: divide by zero/));
+
+check('named eq unifies', () => assert.deepEqual(one('eq(x, 42)'),{x:42}));
+check('named assign declares', () => assert.deepEqual(one('assign(x, 42)'),{x:42}));
+check('special membership calls check values', () =>
+  assert.deepEqual(one('a := internal.member_2(1,[2]); b := internal.member_3("k",1,{"k":1})'), {a:false,b:true}));
+check('wildcard cannot supply an unbound value', () => errCode('x = _','rego_unsafe_var_error'));
+check('wildcard inside an array can wait for its partner', () =>
+  assert.deepEqual(one('[x,x] = [_,1]'), {x:1}));
+check('negating a unification checks existence', () => assert.equal(val('not input.a = 1'),true));
+check('unification uses exact object size in either direction', () => undef('{"a":1, "b":2} = {"a":x}'));
+check('numeric spelling retained for evaluated duplicate keys', () =>
+  assert.equal(val('json.marshal({input:1,1:1})',{input:'1.0'}),'{"1":1}'));
+check('reserved direct input query stays out of bindings', () =>
+  assert.equal(Object.hasOwn(rows('input', {input:'0'})[0], 'bindings'),false));
+check('a ref head can bind the index used by its value', () =>
+  assert.deepEqual(modVal('package p\nr[input[i]] := i','data.p.r',{input:'["a","b"]'}),{a:0,b:1}));
+check('a comprehension output key can bind its value index', () =>
+  assert.deepEqual(val('{input[i]:i | true}',{input:'["a","b"]'}),{a:0,b:1}));
+check('comprehension body cannot reference an unsafe output', () =>
+  errCode('[x | x > 1]', 'rego_unsafe_var_error'));
+check('separate comprehension local bindings do not leak', () =>
+  assert.deepEqual(one('a := [x | x = 2]; b := [x | x = 3]'),{a:[2],b:[3]}));
+check('a repeated argument matches only equal values', () =>
+  assert.equal(modVal('package p\nf(x,x) := x','data.p.f(3,3)'),3));
+check('repeated argument rejects distinct values', () =>
+  undef('data.p.f(2,3)',{modules:['package p\nf(x,x) := x']}));
+check('an unbound variable in a set cannot bind via an array', () => errCode('[{x}] = input','rego_unsafe_var_error'));
+check('undefined negated refs respect scope under every', () =>
+  assert.equal(val('every x in ["a", "b"] { not input[x] }',{input:'{}'}),true));
+check('with input creates an object through scalar ancestors', () =>
+  assert.deepEqual(val('input with input.a as "x" with input.a.b as "y"'),{a:{b:'y'}}));
+examples([
+  ['array.slice([1,2,3], 3, 1)',[]],
+  ['array.concat([null,false],[])',[null,false]],
+  ['object.get({"a":[{"b":null}]},["a",0,"b"],7)',null],
+  ['object.get({"a":false},["a"],true)',false],
+  ['object.union_n([{"a":{"x":1}},{"a":{"y":2}}])',{a:{x:1,y:2}}],
+  ['{1.0, 1e0, -0} == {0,1}',true],
+  ['intersection({{1,2},{2,3},{2}})',[2]],
+  ['union({{1,2},{2,3},{2}})',[1,2,3]],
+  ['1.2e-18 + 3e-19 == 0.0000000000000000015', true],
+  ['100000000000000000000000000001 % 10',1],
+  ['(1e32 + 1) - 1e32',1],
+  ['9007199254740993.01 > 9007199254740993',true],
+  ['[1,2] < [1,2,0]',true],
+  ['{"a":2} > {"a":1,"b":3}',true],
+  ['{1,3} > {1,2,4}',true],
+  ['sprintf("%q", ["a\\b\\f"])','"a\\b\\f"'],
+  ['sprintf("%q", ["x\u200By"])','"x\\u200by"'],
+]);
+
+check('named template helper formats mixed values', () =>
+  assert.equal(val('internal.template_string(["n=", 2, " ", true])'), 'n=2 true'));
+check('with uses the original context to compute all values', () =>
+  assert.deepEqual(val('input with input.a as 2 with input.b as input.a', {input:'{"a":1}'}), {a:2,b:1}));
+check('partial objects can have false or null keys', () =>
+  assert.deepEqual(modVal('package p\nr[k] := k if some k in [false,null]', 'data.p.r'),{false:false,null:null}));
+check('module imports do not leak across files', () =>
+  assert.deepEqual(val('data.p',{modules:['package p\nimport input.a as x\na := x','package p\nimport input.b as x\nb := x'],input:'{"a":2,"b":3}'}),{a:2,b:3}));
+check('shadowed imports are compile errors', () =>
+  errCode('true','rego_compile_error',{modules:['package p\nimport data.q as x\nimport input.v as x']}));
+check('function mock can call the original without recursion', () =>
+  assert.equal(modVal('package p\nf(x) := x+1\ng(x) := f(x)*2','data.p.f(2) with data.p.f as data.p.g'),6));
+check('function overloading and else do not override matched false', () =>
+  assert.equal(modVal('package p\nf(1) := false else := true\nf(2) := 3','data.p.f(1)'),false));
+check('ordered comparison still uses exact numbers across exponents', () =>
+  assert.equal(val('1e-1000 < 1e-999'),true));
+check('negative zero indexes as zero', () => assert.equal(val('[42][-0]'),42));
+check('array ref with a ref index can bind an outer variable', () =>
+  assert.deepEqual(binds('r := ["a","b"][input[i]]', {input:'[1,0]'}), [{i:0,r:'b'},{i:1,r:'a'}]));
+check('only one unbound wildcard in set comprehension output', () =>
+  assert.deepEqual(val('{input[_] | true}',{input:'[1,1,2]'}),[1,2]));
+check('ground object key patterns are matched at their actual size', () =>
+  undef('{"a": x} := input',{input:'{"a":1,"b":2}'}));
+check('strict first error survives a later conflict', () =>
+  assert.throws(() => mod('package p\nr := 1/0\nr := 2\nr := 3', 'data.p.r',{strict:true}), /divide by zero/));
+check('strict error from a failing branch does not leak to the next query', () => {
+  errCode('count(input)', 'eval_type_error', {strict:true,input:'false'});
+  assert.equal(val('count(input)',{strict:true,input:'[]'}),0);
+});
+check('zero precision integer printing', () => assert.equal(val('sprintf("%.0d", [0])'),''));
+check('integer precision disables width zero padding', () => assert.equal(val('sprintf("%06.3d", [7])'),'   007'));
+check('float precision rounds ties to even', () => assert.equal(val('sprintf("%.0f", [2.5])'),'2'));
+check('general float precision', () => assert.equal(val('sprintf("%.3g", [12345.6])'),'1.23e+04'));
+check('normalization of the civil date handles a leap day', () =>
+  assert.deepEqual(val('time.date(time.add_date(time.parse_rfc3339_ns("2024-02-29T12:34:56Z"),1,0,0))'),[2025,3,1]));
+builtinFailure('union(input)', 'eval_type_error', '[]');
+builtinFailure('intersection(input)', 'eval_type_error', '[]');
+builtinFailure('time.add_date(input,0,0,1)', 'eval_type_error', '[0,"UTC"]');
+builtinFailure('time.date(input)', 'eval_builtin_error', '[0,"UTC","RFC3339"]');
+builtinFailure('time.parse_ns("2006-01-02 Mon","2020-01-01 Bad")');
 
 console.log(`\n${passed} passed, ${failed} failed, ${passed + failed} total assertions`);
 if (failures.length) {

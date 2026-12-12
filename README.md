@@ -40,18 +40,14 @@ their exact text (`1.50`, a 30-digit integer) just as OPA reads them.
 The return value is a string: canonical JSON text of the result set, modeled
 on `opa eval --format json` and simplified as follows.
 
-- An array of rows, sorted canonically (by bindings, then expression values,
-  in OPA's total order). Duplicate rows are removed.
-- An undefined query is `"[]"`.
-- Each row is
-  `{"expressions":[{"value":...,"text":...,"location":{"row":n,"column":n}}, ...],"bindings":{...}}`
-  with one expression entry per top-level query literal (its value, source
-  text, and 1-based start location) and the bindings of every variable the
-  query names (wildcards excluded).
-- Sets encode as JSON arrays sorted in OPA order.
-- Objects whose keys are all strings encode as JSON objects with keys sorted
-  in OPA order. Any other object encodes as
-  `{"$object":[[key, value], ...]}` with pairs in OPA key order.
+- Each result row has an `expressions` array. Each entry records the literal's
+  source `text` and evaluated `value`. The optional `bindings` object contains
+  the query's named variables. Wildcards and source locations are omitted.
+- An undefined query returns `"[]"`.
+- Rows are sorted by their canonical JSON text in Unicode code point order.
+  Repeated solutions are retained.
+- Sets encode as arrays in OPA order. Object keys are sorted by code point.
+  Non-string keys become the JSON text of the key.
 - Numbers encode with their exact decimal text; a literal `1.0` stays `1.0`,
   while computed numbers are normalized (`0.1 + 0.2` is `0.3`).
 
@@ -73,12 +69,12 @@ error encountered. Conflict, `with`-merge, and compile errors always throw.
 
 | Area | Coverage |
 |---|---|
-| Lexer | identifiers, keywords (also as ref segments), string escapes incl. `\uXXXX` surrogate pairs, raw strings, exact decimal number literals, comments, template strings `$"...{expr}..."` and raw `` $`...` `` with `{{`/`}}` escapes |
-| Parser | `package`, `import` (`data.`/`input.`, `as`, `rego.v1`/`future.keywords.*` no-ops), complete rules (`:=`, `=`, `if` with braced or single-literal bodies), `default`, `else` chains, partial set (`contains`), partial object (`p[k] := v`, `p[k]`), functions with pattern arguments, general ref heads (`p.q[x].r := v`, `a.b contains x`), bodies separated by newline/semicolon |
+| Lexer | identifiers, keywords (also as ref segments), string escapes incl. `\uXXXX` surrogate pairs, raw strings, exact decimal number literals, comments, template strings `$"...{expr}..."` and raw `` $`...` `` with `\{` escapes |
+| Parser | `package`, `import` (`data.`/`input.`, `as`, `rego.v1`/`future.keywords.*` no-ops), complete rules (`:=`, `=`, `if` with braced or single-literal bodies), `default`, `else` chains, partial set (`contains`), partial object (`p[k] := v`, `p[k] if …`), functions with pattern arguments, general ref heads (`p.q[x].r := v`, `a.b contains x`), bodies separated by newline/semicolon |
 | Expressions | refs (`a.b`, `a["b"]`, `a[x]`, `input`/`data` roots), calls incl. output-argument form `count(xs, n)`, infix operators with OPA precedence (`in`, relations, `\|`, `&`, `+ -`, `* / %`), `=` unification, `:=` assignment, unary minus, `in` membership (`x in xs`, `k, v in xs`), `some x, y`, `some x in xs`, `every x in xs {...}`, `not expr`, array/set/object comprehensions, `with input as v` / `with data.x as v` / function and builtin replacement |
 | Evaluation | backtracking iteration over refs into arrays/objects/sets (variables in refs enumerate), undefined semantics (`not undefined` holds), unification with nested destructuring patterns and repeated variables, complete-rule and function conflict detection, partial set/object collection with key conflicts, defaults, else chains, virtual documents (`data.pkg` extent merging rules and base data), body reordering for safety, recursion detection |
 | Values | null/bool/exact-decimal number/string/array/object (any value as key)/set, OPA total order (null < bool < number < string < array < object < set), value equality (`1 == 1.0 == 1e0`), canonical iteration order, exact `BigInt`-based decimal `+ - *`, comparisons, and terminating division |
-| Builtins | comparison, arithmetic, `abs/ceil/floor/round`, `numbers.range(_step)`, `to_number`, `format_int`, `bits.*`, `count/sum/product/max/min/sort/sort_by/all/any`, `array.concat/slice/reverse/flatten`, set `& \| -`, `intersection`, `union`, `object.get/keys/remove/filter/union/union_n/subset`, type checks and `type_name`, string family (`concat`, `split`, `strings.split_n`, affixes, `trim*`, `lower/upper`, `contains`, `indexof(_n)`, `strings.count`, `replace`, `strings.replace_n`, `substring`, `strings.reverse`), `sprintf` (common verbs, flags, width/precision, `%[n]` indexes), `json.marshal(_with_options)/unmarshal/is_valid/filter/remove/patch/pointer_escape`, `walk` as a relation, `graph.reachable(_paths)`, `base64/base64url/hex` (hand-rolled, no host codecs), `urlquery.*`, `uri.parse/is_valid`, `regex.match/is_valid/find_n/find_all_string_submatch_n/split/replace/template_match/globs_match` (basic), `glob.match/quote_meta`, `semver.is_valid/compare`, `units.parse/parse_bytes`, `net.cidr_is_valid/contains/intersects/contains_matches/expand/merge` (IPv4 + IPv6), `crypto.md5/sha1/sha256`, `crypto.hmac.*`, `io.jwt.decode/verify_hs256/384/512`, `time.parse_rfc3339_ns/parse_duration_ns/date/clock/weekday/add_date`, `trace`, `print` |
+| Builtins | comparison, arithmetic, `abs/ceil/floor/round`, `numbers.range(_step)`, `to_number`, `format_int`, `bits.*`, `count/sum/product/max/min/sort/sort_by/all/any`, `array.concat/slice/reverse/flatten`, set `& \| -`, `intersection`, `union`, `object.get/keys/remove/filter/union/union_n/subset`, type checks and `type_name`, string family (`concat`, `split`, `strings.split_n`, affixes, `trim*`, `lower/upper`, `contains`, `indexof(_n)`, `strings.count`, `replace`, `strings.replace_n`, `substring`, `strings.reverse`), `sprintf` (common verbs, flags, width/precision, `%[n]` indexes), `json.marshal(_with_options)/unmarshal/is_valid/filter/remove/patch/pointer_escape`, `walk` as a relation, `graph.reachable(_paths)`, `base64/base64url/hex` (hand-rolled, no host codecs), `urlquery.*`, `uri.parse/is_valid`, `regex.match/is_valid/find_n/find_all_string_submatch_n/split/replace/template_match/globs_match` (basic), `glob.match/quote_meta`, `semver.is_valid/compare`, `units.parse/parse_bytes`, `net.cidr_is_valid/contains/intersects/contains_matches/expand/merge` (IPv4 + IPv6), `crypto.md5/sha1/sha256`, `crypto.hmac.*`, `io.jwt.decode/verify_hs256/384/512`, `time.parse_rfc3339_ns/parse_ns/parse_duration_ns/format/date/clock/weekday/add_date/diff`, `trace`, `print` |
 | Safety | locals declared by `:=`/`some`/`some ... in` are renamed apart (shadowing in comprehensions, `every`, negation); assigned-twice and referenced-above are compile errors; variables that cannot be bound before use in negation/`every`/comparisons/builtin arguments raise `rego_unsafe_var_error`; bodies are reordered so binders run before consumers |
 
 Unknown builtins/functions are compile/type errors, never silent undefined.
@@ -90,7 +86,7 @@ node test/run.mjs     # or: npm test
 node main.ts          # smoke demo
 ```
 
-The suite (466 assertions) covers language features, undefined propagation,
+The suite (758 assertions) covers language features, undefined propagation,
 conflicts, defaults, else, comprehensions and shadowing, `with` modifiers,
 imports, destructuring, ordering/equality, exact numbers, builtin families,
 error codes, and strict vs non-strict builtin errors.
@@ -113,6 +109,8 @@ Honest shortfalls relative to OPA v1.23:
   matching semantics differ; `regex.globs_match` is a basic approximation.
 - `sprintf` covers common verbs/flags; exotic Go formatting (e.g. `%#v`
   Go-syntax output, `%U`) is approximated.
+- Time parsing and formatting support UTC and common Go layouts. Unusual
+  layouts, URI escaping and regex glob intersection may differ from Go.
 - Nondeterministic / host builtins are absent and raise undefined-function
   errors: `http.send`, `time.now_ns`, `rand.intn`, `uuid.rfc4122`,
   `net.lookup_ip_addr`, `opa.runtime`, `rego.metadata.*`.
@@ -136,4 +134,4 @@ Honest shortfalls relative to OPA v1.23:
 
 MIT (see `LICENSE`).
 
-Verified locally on 2026-12-12: `node test/run.mjs` — 466 passed, 0 failed.
+Verified locally on 2026-12-12: `node test/run.mjs` — 758 passed, 0 failed.

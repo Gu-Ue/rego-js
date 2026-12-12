@@ -80,11 +80,6 @@ export class Parser {
         continue;
       }
       rules.push(this.parseRule(index));
-      // rules are separated by a newline (or end of input)
-      const t = this.peek();
-      if (t.type !== 'eof' && !t.nl && !this.at(';')) {
-        this.fail(`unexpected ${this.describe(t)} after rule`);
-      }
     }
     return { package: pkg, imports, rules, comments: this.comments, index };
   }
@@ -97,15 +92,13 @@ export class Parser {
       else if (t.type === 'string') parts.push(t.value);
       else this.fail('expected a name in path');
       if (this.accept('.')) continue;
-      if (this.at('[')) {
-        this.next();
+      while (this.accept('[')) {
         const s = this.next();
         if (s.type !== 'string') this.fail('expected string segment');
         parts.push(s.value);
         this.expect(']');
-        if (this.accept('.')) continue;
       }
-      break;
+      if (!this.accept('.')) break;
     }
     return parts;
   }
@@ -178,14 +171,23 @@ export class Parser {
   parseRuleTail(rule) {
     if (!this.keywordRef() && this.accept('contains')) rule.contains = this.parseTerm();
     else if (this.accept(':=') || this.accept('=')) rule.value = this.parseTerm();
-    if (!this.keywordRef() && this.accept('if')) rule.body = this.parseRuleBody();
-    else if (this.at('{')) this.fail('rule body requires if in Rego v1');
+    if (!this.keywordRef() && this.accept('if')) {
+      if (rule.default) this.fail('default rule cannot have a body');
+      rule.body = this.parseRuleBody();
+    } else if (this.at('{')) this.fail('rule body requires if in Rego v1');
+    else if (!rule.default && !rule.args && !rule.value && !rule.contains) this.fail('rule requires if or a value');
   }
 
   parseRuleBody() {
     if (this.at('{')) {
+      const mark = this.pos;
       this.next();
-      return this.parseBody('}');
+      try { return this.parseBody('}'); }
+      catch (error) {
+        // A colon after the first term starts an object expression.
+        if (!this.at(':')) throw error;
+        this.pos = mark;
+      }
     }
     return [this.parseLiteral()];
   }
@@ -200,13 +202,13 @@ export class Parser {
   parseBody(close) {
     const literals = [];
     for (;;) {
-      while (this.accept(';')) { /* separator */ }
+      if (this.accept(';') && (!literals.length || this.atType('eof'))) this.fail('unexpected separator');
       if (close ? this.at(close) : this.atType('eof')) break;
       if (this.atType('eof')) this.fail(`expected ${close} but got end of input`);
       literals.push(this.parseLiteral());
       const t = this.peek();
       if (close ? this.at(close) : t.type === 'eof') continue;
-      if (this.at(';') || t.nl) continue;
+      if (!close || this.at(';') || t.nl) continue;
       this.fail(`unexpected ${this.describe(t)}`);
     }
     if (close) this.expect(close);
@@ -300,6 +302,7 @@ export class Parser {
     const domain = this.parseTerm();
     this.expect('{');
     const body = this.parseBody('}');
+    if (!body.length) this.fail('empty every body');
     return { kind: 'every', key, value, domain, body };
   }
 
@@ -308,7 +311,7 @@ export class Parser {
     let left = this.parseOperand();
     for (;;) {
       const t = this.peek();
-      if (t.nl) break;
+      if (t.nl && !this.at('-')) break;
       const op = (t.type === 'punct' || (t.type === 'keyword' && t.value === 'in')) ? t.value : null;
       if (!op || !(op in INFIX) || op === exclude) break;
       const [power, fn] = INFIX[op];
@@ -350,9 +353,10 @@ export class Parser {
         parts: t.value.parts.map((p) => {
           if (p.str !== undefined) return { str: p.str };
           const sub = new Parser(p.expr);
-          const term = sub.parseTerm();
+          const part = sub.parseLiteral();
+          if (part.kind !== 'expr') sub.fail('expected interpolation expression');
           if (!sub.atType('eof')) sub.fail('unexpected token in template interpolation');
-          return { term };
+          return part;
         }),
       };
     } else if (this.at('[')) {
@@ -426,6 +430,7 @@ export class Parser {
     if (this.accept(']')) return { kind: 'array', items: [] };
     const first = this.parseTerm(0, '|');
     if (this.accept('|')) {
+      if (this.at(']') || this.at('}')) this.fail('empty comprehension body');
       const body = this.parseBody(']');
       return { kind: 'compr', form: 'array', term: first, body };
     }
@@ -445,6 +450,7 @@ export class Parser {
     let firstValue = null;
     if (this.accept(':')) firstValue = this.parseTerm(0, '|');
     if (this.accept('|')) {
+      if (this.at(']') || this.at('}')) this.fail('empty comprehension body');
       const body = this.parseBody('}');
       if (firstValue !== null) return { kind: 'compr', form: 'object', key: firstKey, value: firstValue, body };
       return { kind: 'compr', form: 'set', term: firstKey, body };

@@ -2,10 +2,11 @@
 // time, graphs, and JSON Patch.
 import {
   Num, Obj, SetV, UNDEF, objOf, setOf, typeName, keyOf, equal,
-  utf8Encode, utf8Decode, lookupValue, builtinErr,
+  utf8Encode, utf8Decode, lookupValue, builtinErr, parseJSON,
 } from './value.js';
 import { def, need, needStr, needArr, needObj, needInt, numOf, parseJSONPath } from './builtins.js';
-import { base64UrlDecodeBytes, b64Encode } from './builtins2.js';
+import { parseLayout, formatLayout } from './layout.js';
+import { base64UrlDecodeBytes } from './builtins2.js';
 
 // ---- hashes (pure JS) ------------------------------------------------------------
 const rotr = (x, n) => ((x >>> n) | (x << (32 - n))) >>> 0;
@@ -201,42 +202,49 @@ function hmacBytes(algo, keyBytes, msgBytes) {
   return fn([...outer, ...fn([...inner, ...msgBytes])]);
 }
 for (const algo of ['md5', 'sha1', 'sha256', 'sha512']) {
-  def('crypto.hmac.' + algo, 2, (args) => hexOf(hmacBytes(algo,
-    utf8Encode(needStr('crypto.hmac.' + algo, args, 0)),
-    utf8Encode(needStr('crypto.hmac.' + algo, args, 1)))));
+  const name = 'crypto.hmac.' + algo;
+  def(name, 2, (args) => {
+    const message = needStr(name, args, 0), key = needStr(name, args, 1);
+    return hexOf(hmacBytes(algo, utf8Encode(key), utf8Encode(message)));
+  });
 }
 def('crypto.hmac.equal', 2, (args) => needStr('crypto.hmac.equal', args, 0) === needStr('crypto.hmac.equal', args, 1));
 
 // ---- JWT ---------------------------------------------------------------------------
 function jwtParts(token, name) {
   const parts = token.split('.');
-  if (parts.length !== 3) throw builtinErr(`${name}: token is malformed`);
-  const decodeJSON = (part) => {
-    try {
-      const text = utf8Decode(base64UrlDecodeBytes(part));
-      return JSON.parse(text);
-    } catch { throw builtinErr(`${name}: could not decode token`); }
+  if (parts.length === 1) throw builtinErr(name + ': encoded JWT had no period separators');
+  if (parts.length !== 3) throw builtinErr(name + ': encoded JWT must have 3 sections, found ' + parts.length);
+  const decode = (index, label) => {
+    let bytes;
+    try { bytes = base64UrlDecodeBytes(parts[index]); }
+    catch (e) {
+      throw builtinErr(`${name}: JWT ${label} had invalid encoding: ${e.message.replace('base64url.decode: ', '')}`);
+    }
+    if (index === 2) return hexOf(bytes);
+    try { return parseJSON(utf8Decode(bytes)); }
+    catch { throw builtinErr(`${name}: could not decode JWT ${label}`); }
   };
-  return { header: decodeJSON(parts[0]), payload: decodeJSON(parts[1]), signature: parts[2], signingInput: parts[0] + '.' + parts[1] };
-}
-function jsToValue(v) {
-  if (v === null || typeof v === 'boolean' || typeof v === 'string') return v;
-  if (typeof v === 'number') return new Num(String(v));
-  if (Array.isArray(v)) return v.map(jsToValue);
-  return objOf(Object.entries(v).map(([k, val]) => [k, jsToValue(val)]));
+  const header = decode(0, 'header');
+  if (lookupValue(header, 'enc') !== UNDEF) {
+    throw builtinErr(name + ': JWT is a JWE object, which is not supported');
+  }
+  return { header, payload: decode(1, 'payload'), signature: decode(2, 'signature'),
+    signingInput: parts[0] + '.' + parts[1] };
 }
 def('io.jwt.decode', 1, (args) => {
-  const { header, payload, signature } = jwtParts(needStr('io.jwt.decode', args, 0), 'io.jwt.decode');
-  return [jsToValue(header), jsToValue(payload), signature];
+  const name = 'io.jwt.decode';
+  let token = jwtParts(needStr(name, args, 0), name);
+  while (lookupValue(token.header, 'cty') === 'JWT' && typeof token.payload === 'string') {
+    token = jwtParts(token.payload, name);
+  }
+  return [token.header, token.payload, token.signature];
 });
 for (const [name, algo] of [['io.jwt.verify_hs256', 'sha256'], ['io.jwt.verify_hs384', 'sha384'], ['io.jwt.verify_hs512', 'sha512']]) {
   def(name, 2, (args) => {
-    const secret = needStr(name, args, 0);
-    const token = needStr(name, args, 1);
-    const { header, payload, signature, signingInput } = jwtParts(token, name);
-    const expected = b64Encode(hmacBytes(algo, utf8Encode(secret), utf8Encode(signingInput)),
-      'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_', false);
-    return [expected === signature.replace(/=+$/, ''), jsToValue(header), jsToValue(payload)];
+    const token = needStr(name, args, 0), secret = needStr(name, args, 1);
+    const { signature, signingInput } = jwtParts(token, name);
+    return hexOf(hmacBytes(algo, utf8Encode(secret), utf8Encode(signingInput))) === signature;
   });
 }
 
@@ -272,56 +280,89 @@ function nsParts(ns) {
   if (sod < 0n) { sod += 86400n; days -= 1n; }
   return { days: Number(days), sod: Number(sod), rem };
 }
-def('time.parse_rfc3339_ns', 1, (args) => {
-  const s = needStr('time.parse_rfc3339_ns', args, 0);
-  const m = /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$/.exec(s);
-  if (!m) throw builtinErr(`time.parse_rfc3339_ns: could not parse ${JSON.stringify(s)}`);
-  const [, y, mo, d, h, mi, sec, frac, zone] = m;
-  const days = daysFromCivil(Number(y), Number(mo), Number(d));
-  let seconds = BigInt(days) * 86400n + BigInt(h) * 3600n + BigInt(mi) * 60n + BigInt(sec);
-  if (zone !== 'Z' && zone !== 'z') {
-    const sign = zone[0] === '-' ? -1n : 1n;
-    seconds -= sign * (BigInt(zone.slice(1, 3)) * 3600n + BigInt(zone.slice(4, 6)) * 60n);
+function checkedNS(value, name, message = 'time outside of valid range') {
+  if (BigInt.asIntN(64, value) !== value) throw builtinErr(name + ': ' + message);
+  return value;
+}
+function timestamp(name, args, index = 0) {
+  const value = args[index];
+  if (!Array.isArray(value)) return checkedNS(needInt(name, args, index), name, 'timestamp too big');
+  if (value.length < 2 || value.length > (name === 'time.format' ? 3 : 2) || !['UTC', ''].includes(value[1])) {
+    throw builtinErr(name + ': invalid timestamp or time zone');
   }
-  let ns = seconds * NS_PER_SEC;
-  if (frac) ns += BigInt((frac.slice(1) + '000000000').slice(0, 9));
-  return numOf(ns);
-});
+  return checkedNS(needInt(name, value, 0), name, 'timestamp too big');
+}
+function parseTime(name, layout, text) {
+  const parts = parseLayout(layout, text);
+  const invalid = () => builtinErr(name + ': could not parse ' + JSON.stringify(text));
+  if (!parts) throw invalid();
+  const [y, m, d, h, min, sec] = parts.slice(0, 6).map(Number);
+  const [, , , , , , frac, zone] = parts;
+  const days = daysFromCivil(y, m, d);
+  const [year, month, day] = civilFromDays(days);
+  if (year !== y || month !== m || day !== d || h >= 24 || min >= 60 || sec >= 60) throw invalid();
+  let seconds = days * 86400 + h * 3600 + min * 60 + sec;
+  if (zone !== 'Z') {
+    const hours = Number(zone.slice(1,3)), minutes = Number(zone.slice(3).replace(':',''));
+    if (hours > 24 || minutes > 60) throw invalid();
+    seconds -= (zone[0] === '-' ? -1 : 1) * (hours * 3600 + minutes * 60);
+  }
+  const nanos = BigInt((frac || '').slice(1,10).padEnd(9, '0'));
+  return numOf(checkedNS(BigInt(seconds) * NS_PER_SEC + nanos, name));
+}
+def('time.parse_rfc3339_ns', 1, (args) =>
+  parseTime('time.parse_rfc3339_ns', 'RFC3339', needStr('time.parse_rfc3339_ns', args, 0)));
+def('time.parse_ns', 2, (args) =>
+  parseTime('time.parse_ns', needStr('time.parse_ns', args, 0), needStr('time.parse_ns', args, 1)));
 def('time.parse_duration_ns', 1, (args) => {
   const s = needStr('time.parse_duration_ns', args, 0);
-  const units = { ns: 1n, us: 1000n, 'µs': 1000n, ms: 1000000n, s: NS_PER_SEC, m: 60n * NS_PER_SEC, h: 3600n * NS_PER_SEC };
+  const units = { ns: 1n, us: 1000n, 'µs': 1000n, 'μs': 1000n, ms: 1000000n, s: NS_PER_SEC, m: 60n * NS_PER_SEC, h: 3600n * NS_PER_SEC,
+    d: 86400n * NS_PER_SEC, w: 604800n * NS_PER_SEC, y: 31536000n * NS_PER_SEC };
   let rest = s;
   let sign = 1n;
   if (rest.startsWith('-')) { sign = -1n; rest = rest.slice(1); }
+  else if (rest.startsWith('+')) rest = rest.slice(1);
+  if (!rest) throw builtinErr('time.parse_duration_ns: invalid duration');
   if (rest === '0') return numOf(0);
   let total = 0n;
   while (rest !== '') {
-    const m = /^([0-9]+(?:\.[0-9]+)?)(ns|us|µs|ms|s|m|h)/.exec(rest);
+    const m = /^([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h|d|w|y)/.exec(rest);
     if (!m) throw builtinErr(`time.parse_duration_ns: could not parse ${JSON.stringify(s)}`);
     const [whole, frac = ''] = m[1].split('.');
     total += BigInt(whole) * units[m[2]];
     if (frac) total += (BigInt(frac) * units[m[2]]) / 10n ** BigInt(frac.length);
     rest = rest.slice(m[0].length);
   }
-  return numOf(sign * total);
+  return numOf(checkedNS(sign * total, 'time.parse_duration_ns'));
 });
-def('time.date', 1, (args) => {
-  const ns = needInt('time.date', args, 0);
-  return civilFromDays(nsParts(ns).days).map(numOf);
+const weekdays = ['Thursday', 'Friday', 'Saturday', 'Sunday', 'Monday', 'Tuesday', 'Wednesday'];
+const weekdayOf = (days) => weekdays[((days % 7) + 7) % 7];
+const clockOf = (sod) => [Math.floor(sod / 3600), Math.floor((sod % 3600) / 60), sod % 60];
+def('time.date', 1, (args) => civilFromDays(nsParts(timestamp('time.date', args)).days).map(numOf));
+def('time.clock', 1, (args) => clockOf(nsParts(timestamp('time.clock', args)).sod).map(numOf));
+def('time.weekday', 1, (args) => weekdayOf(nsParts(timestamp('time.weekday', args)).days));
+def('time.format', 1, (args) => {
+  const { days, sod, rem } = nsParts(timestamp('time.format', args));
+  const layout = Array.isArray(args[0]) && args[0].length === 3 ? needStr('time.format', args[0], 2) : 'RFC3339';
+  return formatLayout(layout, civilFromDays(days), clockOf(sod), weekdayOf(days), rem);
 });
-def('time.clock', 1, (args) => {
-  const ns = needInt('time.clock', args, 0);
-  const { sod } = nsParts(ns);
-  return [Math.floor(sod / 3600), Math.floor((sod % 3600) / 60), sod % 60].map(numOf);
-});
-def('time.weekday', 1, (args) => {
-  const ns = needInt('time.weekday', args, 0);
-  const names = ['Thursday', 'Friday', 'Saturday', 'Sunday', 'Monday', 'Tuesday', 'Wednesday'];
-  const days = nsParts(ns).days;
-  return names[((days % 7) + 7) % 7];
+def('time.diff', 2, (args) => {
+  let a = timestamp('time.diff', args), b = timestamp('time.diff', args, 1);
+  if (b < a) [a, b] = [b, a];
+  const start = nsParts(a), end = nsParts(b);
+  const [y, m, d] = civilFromDays(start.days), [yy, mm, dd] = civilFromDays(end.days);
+  let years = yy - y, months = mm - m, days = dd - d;
+  let seconds = end.sod - start.sod;
+  if (seconds < 0) { seconds += 86400; days--; }
+  if (days < 0) {
+    days += daysFromCivil(y + Number(m === 12), m % 12 + 1, 1) - daysFromCivil(y, m, 1);
+    months--;
+  }
+  if (months < 0) { months += 12; years--; }
+  return [years, months, days, ...clockOf(seconds)].map(numOf);
 });
 def('time.add_date', 4, (args) => {
-  const ns = needInt('time.add_date', args, 0);
+  const ns = checkedNS(needInt('time.add_date', args, 0), 'time.add_date', 'timestamp too big');
   const years = Number(needInt('time.add_date', args, 1));
   const months = Number(needInt('time.add_date', args, 2));
   const addDays = Number(needInt('time.add_date', args, 3));
@@ -330,10 +371,9 @@ def('time.add_date', 4, (args) => {
   const totalMonths = (y * 12 + (m - 1)) + years * 12 + months;
   y = Math.floor(totalMonths / 12);
   m = totalMonths - y * 12 + 1;
-  // clamp day to month length, as Go's AddDate normalizes overflow instead;
-  // normalization: let daysFromCivil roll over.
+  // Let daysFromCivil roll overflow days into the following month.
   const newDays = daysFromCivil(y, m, d) + addDays;
-  return numOf(BigInt(newDays) * 86400n * NS_PER_SEC + BigInt(sod) * NS_PER_SEC + rem);
+  return numOf(checkedNS((BigInt(newDays) * 86400n + BigInt(sod)) * NS_PER_SEC + rem, 'time.add_date'));
 });
 
 // ---- graphs ----------------------------------------------------------------------------
@@ -353,7 +393,7 @@ def('graph.reachable', 2, (args) => {
   const queue = Array.isArray(initial) ? [...initial] : [...initial.elems];
   while (queue.length) {
     const node = queue.shift();
-    if (seen.has(keyOf(node))) continue;
+    if (seen.has(keyOf(node)) || !edges.has(keyOf(node))) continue;
     seen.set(keyOf(node), node);
     const entry = edges.get(keyOf(node));
     if (entry) queue.push(...entry.neighbors);
@@ -371,12 +411,12 @@ def('graph.reachable_paths', 2, (args) => {
     const key = keyOf(path);
     if (seenPaths.has(key)) return;
     seenPaths.add(key);
-    out.push(path);
     const last = path[path.length - 1];
     const entry = edges.get(keyOf(last));
     if (!entry) return;
+    if (!entry.neighbors.length) out.push(path);
     for (const next of entry.neighbors) {
-      if (path.some((p) => equal(p, next))) continue;
+      if (path.some((p) => equal(p, next))) { out.push(path); continue; }
       visit([...path, next]);
     }
   };
