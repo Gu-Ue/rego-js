@@ -1,0 +1,1 @@
+{"description":"A Rego (OPA v1) evaluator in plain JavaScript, zero dependencies","engines":{"node":">=22"},"exports":{".":"./src/index.js"},"license":"MIT","main":"src/index.js","name":"rego-js","scripts":{"demo":"node main.ts","test":"node test/run.mjs"},"type":"module","version":"0.1.0"}

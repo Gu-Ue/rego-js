@@ -1,0 +1,702 @@
+// Compilation: imports, the rule tree, local renaming (shadowing),
+// name resolution, declaration checks, safety, and recursion detection.
+import {
+  UNDEF, Obj, SetV, objOf, setOf, keyOf, typeName,
+  compileErr, typeErr, unsafeErr, err,
+} from './value.js';
+import { BUILTINS } from './builtins.js';
+import './builtins2.js';
+import './builtins3.js';
+import { refName } from './parser.js';
+import {
+  collectPatternVars, shallowNames, allNames, termIO, patternVars,
+  checkBodySafety, checkNestedSafety,
+} from './safety.js';
+export { collectPatternVars } from './safety.js';
+
+let freshCounter = 0;
+const fresh = (name) => name + '#' + (++freshCounter);
+export const pathKey = (path) => path.map(keyOf).join('|');
+
+// Ground value of a head segment term, or UNDEF when not ground.
+export function groundValue(term) {
+  switch (term.kind) {
+    case 'scalar': return term.value;
+    case 'array': {
+      const items = term.items.map(groundValue);
+      return items.includes(UNDEF) ? UNDEF : items;
+    }
+    case 'set': {
+      const items = term.items.map(groundValue);
+      return items.includes(UNDEF) ? UNDEF : setOf(items);
+    }
+    case 'object': {
+      const pairs = [];
+      for (const [k, v] of term.entries) {
+        const kv = groundValue(k), vv = groundValue(v);
+        if (kv === UNDEF || vv === UNDEF) return UNDEF;
+        pairs.push([kv, vv]);
+      }
+      return objOf(pairs);
+    }
+    case 'call': {
+      const builtin = BUILTINS.get(term.fnName);
+      if (!builtin || builtin.relation) return UNDEF;
+      const args = term.args.map(groundValue);
+      if (args.includes(UNDEF)) return UNDEF;
+      try { return builtin.fn(args); } catch { return UNDEF; }
+    }
+    default: return UNDEF;
+  }
+}
+
+const scalarTerm = (value) => ({ kind: 'scalar', value });
+const refTerm = (root, segments) => ({
+  kind: 'ref', head: { kind: 'var', name: root },
+  path: segments.map((s) => (typeof s === 'object' && s !== null && s.kind ? s : scalarTerm(s))),
+});
+
+// ---- renaming / resolution -----------------------------------------------------
+class Scope {
+  constructor(ctx, opts = {}) {
+    this.ctx = ctx; // {package, imports, siblings, program}
+    this.map = opts.map ?? new Map(); // original -> renamed, in scope
+    this.declaredHere = new Set(); // original names declared in this body
+    this.usedHere = new Set(); // original names used (required) in this body
+    this.captureNames = opts.captureNames ?? new Set();
+    this.localizeUnknown = !!opts.localizeUnknown;
+    this.capturedRenamed = opts.capturedRenamed ?? new Set();
+    this.declaredOriginals = opts.declaredOriginals ?? null; // query bindings
+    this.otherNames = new Set(); // names in other literals of this body
+    this.inheritedMap = opts.inheritedMap ?? new Map();
+    this.pendingDeclarations = new Map(); // name -> literal index
+    this.outerRenamed = new Map(); // name -> renamed outer binding, if any
+    this.currentLiteralIndex = -1;
+  }
+  child(opts = {}) {
+    return new Scope(this.ctx, {
+      map: new Map(this.map),
+      inheritedMap: new Map(this.map),
+      captureNames: new Set([...this.captureNames, ...this.otherNames, ...(opts.captureNames ?? [])]),
+      localizeUnknown: true,
+      capturedRenamed: opts.capturedRenamed ?? new Set(),
+    });
+  }
+  resolveVarName(name, pattern) {
+    if (this.map.has(name)) {
+      const renamed = this.map.get(name);
+      if (this.pendingDeclarations.has(name) && !this.declaredHere.has(name) &&
+          !pattern && !this.localizeUnknown) {
+        // Direct required use before the declaration takes effect: it
+        // refers to an outer binding (or is a referenced-above error).
+        this.usedHere.add(name);
+        return this.outerRenamed.get(name) ?? name;
+      }
+      if (this.localizeUnknown && this.inheritedMap.get(name) === renamed) {
+        this.capturedRenamed.add(renamed);
+      }
+      return renamed;
+    }
+    if (this.localizeUnknown && !this.captureNames.has(name)) {
+      const renamed = fresh(name);
+      this.map.set(name, renamed);
+      return renamed;
+    }
+    if (this.localizeUnknown) this.capturedRenamed.add(name);
+    if (!pattern) this.usedHere.add(name);
+    return name;
+  }
+  declare(name, what) {
+    if (this.declaredHere.has(name)) {
+      throw compileErr(`var ${name} declared above`);
+    }
+    if (this.usedHere.has(name) && !this.outerRenamed.has(name)) {
+      throw compileErr(`var ${name} referenced above`);
+    }
+    this.declaredHere.add(name);
+    if (this.pendingDeclarations.has(name)) return this.map.get(name);
+    const renamed = fresh(name);
+    this.map.set(name, renamed);
+    if (this.declaredOriginals) this.declaredOriginals.set(name, renamed);
+    return renamed;
+  }
+}
+
+function transformPattern(term, scope) {
+  if (!term) return term;
+  if (term.kind === 'var') {
+    if (term.wildcard) return term;
+    return { kind: 'var', name: scope.resolveVarName(term.name, true) };
+  }
+  if (term.kind === 'array' || term.kind === 'set') {
+    return { ...term, items: term.items.map((t) => transformPattern(t, scope)) };
+  }
+  if (term.kind === 'object') {
+    return { ...term, entries: term.entries.map(([k, v]) => [transformPattern(k, scope), transformPattern(v, scope)]) };
+  }
+  return transformTerm(term, scope);
+}
+
+function resolveCallTarget(term, scope) {
+  const { ctx } = scope;
+  const name = term.fnName;
+  if (!name) throw typeErr('undefined function');
+  const parts = name.split('.');
+  const head = parts[0];
+  if (scope.map.has(head)) throw typeErr(`undefined function ${name}`);
+  if (head === 'data') return { kind: 'function', path: parts.slice(1) };
+  if (head === 'input') throw typeErr(`undefined function ${name}`);
+  if (ctx.imports.has(head)) {
+    const imported = ctx.imports.get(head);
+    if (imported[0] === 'data') return { kind: 'function', path: [...imported.slice(1), ...parts.slice(1)] };
+    throw typeErr(`undefined function ${name}`);
+  }
+  if (ctx.siblings.has(head)) return { kind: 'function', path: [...ctx.package, ...parts] };
+  if (BUILTINS.has(name)) return { kind: 'builtin', name };
+  throw typeErr(`undefined function ${name}`);
+}
+
+export function callArity(target, program) {
+  if (target.kind === 'builtin') {
+    const b = BUILTINS.get(target.name);
+    return b.variadic ? Infinity : b.arity;
+  }
+  const set = program.ruleSets.get(pathKey(target.path));
+  if (set && set.kind === 'function') return set.arity;
+  return null;
+}
+
+function transformTerm(term, scope) {
+  switch (term.kind) {
+    case 'scalar': return term;
+    case 'var': {
+      const { ctx } = scope;
+      if (!scope.map.has(term.name) && !term.wildcard &&
+          (term.name === 'data' || term.name === 'input')) {
+        return refTerm(term.name, []);
+      }
+      if (!scope.map.has(term.name) && !term.wildcard) {
+        if (ctx.imports.has(term.name)) {
+          const imported = ctx.imports.get(term.name);
+          return refTerm(imported[0], imported.slice(1));
+        }
+        if (ctx.siblings.has(term.name)) {
+          return refTerm('data', [...ctx.package, term.name]);
+        }
+      }
+      if (term.wildcard) return term;
+      return { kind: 'var', name: scope.resolveVarName(term.name, false) };
+    }
+    case 'ref': {
+      const { ctx } = scope;
+      let head = term.head;
+      let prefix = [];
+      if (head.kind === 'var' && !scope.map.has(head.name)) {
+        if (head.name === 'data' || head.name === 'input') {
+          // root document
+        } else if (ctx.imports.has(head.name)) {
+          const imported = ctx.imports.get(head.name);
+          head = { kind: 'var', name: imported[0] };
+          prefix = imported.slice(1).map(scalarTerm);
+        } else if (ctx.siblings.has(head.name)) {
+          head = { kind: 'var', name: 'data' };
+          prefix = [...ctx.package, head.name === 'data' ? term.head.name : head.name].map(scalarTerm);
+          prefix = [...ctx.package.map(scalarTerm), scalarTerm(term.head.name)];
+        } else {
+          head = { kind: 'var', name: scope.resolveVarName(head.name, false) };
+        }
+      } else if (head.kind === 'var') {
+        head = { kind: 'var', name: scope.resolveVarName(head.name, false) };
+      } else {
+        head = transformTerm(head, scope);
+      }
+      const path = [...prefix, ...term.path.map((seg) => transformSegment(seg, scope))];
+      return { kind: 'ref', head, path };
+    }
+    case 'call': {
+      const target = resolveCallTarget(term, scope);
+      const arity = callArity(target, scope.ctx.program);
+      if (arity !== null && arity !== Infinity &&
+          term.args.length !== arity && term.args.length !== arity + 1) {
+        throw typeErr(`${term.fnName}: arity mismatch`);
+      }
+      const args = term.args.map((arg, i) => {
+        if (arity !== null && arity !== Infinity && term.args.length === arity + 1 && i === arity) {
+          return transformPattern(arg, scope);
+        }
+        return transformTerm(arg, scope);
+      });
+      return { ...term, fnTerm: null, args, target, arity: arity === Infinity ? null : arity };
+    }
+    case 'array': return { ...term, items: term.items.map((t) => transformTerm(t, scope)) };
+    case 'set': return { ...term, items: term.items.map((t) => transformTerm(t, scope)) };
+    case 'object':
+      return { ...term, entries: term.entries.map(([k, v]) => [transformTerm(k, scope), transformTerm(v, scope)]) };
+    case 'member':
+      return {
+        ...term,
+        key: term.key ? transformPattern(term.key, scope) : null,
+        value: transformPattern(term.value, scope),
+        domain: transformTerm(term.domain, scope),
+      };
+    case 'unify':
+      return { ...term, lhs: transformTerm(term.lhs, scope), rhs: transformTerm(term.rhs, scope) };
+    case 'assign':
+      return transformAssign(term, scope);
+    case 'template':
+      return {
+        ...term,
+        parts: term.parts.map((p) => (p.str !== undefined ? p : { term: transformTerm(p.term, scope) })),
+      };
+    case 'compr': {
+      const captured = new Set();
+      const termNames = new Set();
+      if (term.term) allNames(term.term, termNames);
+      if (term.key) allNames(term.key, termNames);
+      if (term.value) allNames(term.value, termNames);
+      const child = scope.child({ captureNames: termNames, capturedRenamed: captured });
+      const body = transformBody(term.body, child);
+      const out = { ...term, body, capturedRenamed: captured };
+      if (term.term) out.term = transformTerm(term.term, child);
+      if (term.key) out.key = transformTerm(term.key, child);
+      if (term.value) out.value = transformTerm(term.value, child);
+      return out;
+    }
+    default:
+      throw compileErr(`unsupported term kind ${term.kind}`);
+  }
+}
+
+function transformSegment(seg, scope) {
+  // A direct variable / pattern segment binds during iteration; it never
+  // resolves to an import or sibling rule.
+  if (seg.kind === 'var' || seg.kind === 'array' || seg.kind === 'object') {
+    return transformPattern(seg, scope);
+  }
+  return transformTerm(seg, scope);
+}
+
+function transformAssign(term, scope) {
+  const rhs = transformTerm(term.rhs, scope);
+  const vars = collectPatternVars(term.lhs);
+  if (term.lhs.kind !== 'var' && term.lhs.kind !== 'array' && term.lhs.kind !== 'object') {
+    throw compileErr(':= expects a variable or pattern on the left');
+  }
+  for (const name of vars) scope.declare(name, 'assign');
+  const lhs = transformPattern(term.lhs, scope);
+  return { ...term, lhs, rhs };
+}
+
+function resolveWithTarget(parts, scope) {
+  const { ctx } = scope;
+  const head = parts[0];
+  if (head === 'input') return { kind: 'input', path: parts.slice(1) };
+  if (head === 'data') return { kind: 'data', path: parts.slice(1) };
+  if (ctx.imports.has(head)) {
+    const imported = ctx.imports.get(head);
+    return { kind: imported[0], path: [...imported.slice(1), ...parts.slice(1)] };
+  }
+  if (ctx.siblings.has(head)) return { kind: 'data', path: [...ctx.package, ...parts] };
+  const joined = parts.join('.');
+  if (BUILTINS.has(joined)) return { kind: 'builtin', name: joined };
+  throw compileErr(`with target ${joined} is not defined`);
+}
+
+// If a with-value names a function/builtin, return its descriptor.
+function withValueFunction(term, scope) {
+  const name = refName(term);
+  if (!name) return null;
+  const parts = name.split('.');
+  const { ctx } = scope;
+  if (scope.map.has(parts[0])) return null;
+  if (parts[0] === 'data') {
+    const set = ctx.program.ruleSets.get(pathKey(parts.slice(1)));
+    return set && set.kind === 'function' ? { kind: 'function', path: parts.slice(1) } : null;
+  }
+  if (ctx.siblings.has(parts[0])) {
+    const path = [...ctx.package, ...parts];
+    const set = ctx.program.ruleSets.get(pathKey(path));
+    return set && set.kind === 'function' ? { kind: 'function', path } : null;
+  }
+  if (ctx.imports.has(parts[0])) {
+    const imported = ctx.imports.get(parts[0]);
+    if (imported[0] !== 'data') return null;
+    const path = [...imported.slice(1), ...parts.slice(1)];
+    const set = ctx.program.ruleSets.get(pathKey(path));
+    return set && set.kind === 'function' ? { kind: 'function', path } : null;
+  }
+  if (BUILTINS.has(name)) return { kind: 'builtin', name };
+  return null;
+}
+
+function transformLiteral(lit, scope) {
+  const out = { ...lit, with: [] };
+  if (lit.kind === 'some') {
+    out.renamedVars = lit.vars.map((name) => scope.declare(name, 'some'));
+  } else if (lit.kind === 'someIn') {
+    out.domain = transformTerm(lit.domain, scope);
+    const vars = [...collectPatternVars(lit.key), ...collectPatternVars(lit.value)];
+    for (const name of vars) scope.declare(name, 'some in');
+    out.key = lit.key ? transformPattern(lit.key, scope) : null;
+    out.value = transformPattern(lit.value, scope);
+  } else if (lit.kind === 'every') {
+    out.domain = transformTerm(lit.domain, scope);
+    const captured = new Set();
+    const child = scope.child({ capturedRenamed: captured });
+    const vars = [...collectPatternVars(lit.key), ...collectPatternVars(lit.value)];
+    for (const name of vars) {
+      child.map.set(name, fresh(name));
+      child.declaredHere.add(name);
+    }
+    out.key = lit.key ? transformPattern(lit.key, child) : null;
+    out.value = transformPattern(lit.value, child);
+    out.body = transformBody(lit.body, child);
+    out.capturedRenamed = captured;
+  } else if (lit.negated) {
+    const captured = new Set();
+    const child = scope.child({ capturedRenamed: captured });
+    // Negation sees the outer scope but binds nothing outside; names that
+    // occur elsewhere in the body are captured, the rest are existential.
+    child.captureNames = new Set([...scope.captureNames, ...scope.otherNames]);
+    out.term = transformTerm(lit.term, child);
+    out.capturedRenamed = captured;
+  } else {
+    out.term = transformTerm(lit.term, scope);
+  }
+  for (const modifier of lit.with) {
+    const target = resolveWithTarget(modifier.target, scope);
+    const valueFunction = withValueFunction(modifier.value, scope);
+    out.with.push({
+      target,
+      valueFunction,
+      value: valueFunction ? null : transformTerm(modifier.value, scope),
+    });
+  }
+  return out;
+}
+
+function transformBody(body, scope) {
+  body.forEach((lit, index) => {
+    if (lit.negated) return;
+    let names = [];
+    if (lit.kind === 'some') names = lit.vars;
+    else if (lit.kind === 'someIn') {
+      names = [...collectPatternVars(lit.key), ...collectPatternVars(lit.value)];
+    } else if (lit.kind === 'expr' && lit.term.kind === 'assign') {
+      names = collectPatternVars(lit.term.lhs);
+    }
+    for (const name of names) {
+      if (scope.declaredHere.has(name) || scope.pendingDeclarations.has(name)) continue;
+      scope.pendingDeclarations.set(name, index);
+      if (scope.map.has(name)) scope.outerRenamed.set(name, scope.map.get(name));
+      const renamed = fresh(name);
+      scope.map.set(name, renamed);
+      if (scope.declaredOriginals) scope.declaredOriginals.set(name, renamed);
+    }
+  });
+  const perLiteral = body.map((lit) => shallowNames(lit));
+  return body.map((lit, i) => {
+    scope.currentLiteralIndex = i;
+    scope.otherNames = new Set();
+    perLiteral.forEach((names, j) => {
+      if (j !== i) names.forEach((n) => scope.otherNames.add(n));
+    });
+    return transformLiteral(lit, scope);
+  });
+}
+
+// ---- program assembly ------------------------------------------------------------
+function moduleContext(mod, program, siblingsByPackage) {
+  const imports = new Map();
+  for (const imp of mod.imports) {
+    const path = imp.path;
+    if (path[0] === 'future' || path[0] === 'rego') continue; // no-op imports
+    if (path[0] !== 'data' && path[0] !== 'input') {
+      throw compileErr(`import path must start with data or input: ${path.join('.')}`);
+    }
+    const alias = imp.alias ?? path[path.length - 1];
+    if (imports.has(alias)) throw compileErr(`import ${alias} conflict`);
+    imports.set(alias, path);
+  }
+  return {
+    package: mod.package,
+    imports,
+    siblings: siblingsByPackage.get(mod.package.join('.')) ?? new Set(),
+    program,
+  };
+}
+
+function prepareRule(rule, ctx, program) {
+  // Determine kind and placement.
+  const segments = [{ kind: 'scalar', value: rule.name }, ...rule.path];
+  const ground = segments.map(groundValue);
+  let kind, prefixLength, keyTerm = null, restSegments = [];
+  if (rule.args) {
+    if (ground.includes(UNDEF)) throw compileErr('function name must be ground');
+    kind = 'function';
+    prefixLength = segments.length;
+  } else if (rule.contains) {
+    if (!ground.includes(UNDEF)) { kind = 'set'; prefixLength = segments.length; }
+    else {
+      kind = 'ref';
+      prefixLength = ground.findIndex((g) => g === UNDEF);
+      restSegments = segments.slice(prefixLength);
+    }
+  } else if (!ground.includes(UNDEF)) {
+    kind = 'complete';
+    prefixLength = segments.length;
+  } else if (ground.slice(0, -1).every((g) => g !== UNDEF)) {
+    kind = 'object';
+    prefixLength = segments.length - 1;
+    keyTerm = segments[segments.length - 1];
+  } else {
+    kind = 'ref';
+    prefixLength = ground.findIndex((g) => g === UNDEF);
+    restSegments = segments.slice(prefixLength);
+  }
+  if (rule.else && kind !== 'complete' && kind !== 'function') {
+    throw compileErr('else is only allowed on complete rules and functions');
+  }
+  if (rule.default && kind !== 'complete' && kind !== 'function') {
+    throw compileErr('default is only allowed on complete rules and functions');
+  }
+  const path = [...ctx.package, ...ground.slice(0, prefixLength)];
+
+  const prepareOne = (r, isElse) => {
+    const scope = new Scope(ctx);
+    let args = null;
+    if (r.args) {
+      args = r.args.map((arg) => {
+        const vars = collectPatternVars(arg);
+        for (const name of vars) {
+          if (scope.map.has(name)) throw compileErr(`arg var ${name} declared above`);
+          scope.map.set(name, fresh(name));
+          scope.declaredHere.add(name);
+        }
+        return transformPattern(arg, scope);
+      });
+    }
+    const body = transformBody(r.body, scope);
+    // Head terms see body declarations; other head vars keep their names.
+    const headScope = scope;
+    const value = r.value ? transformTerm(r.value, headScope) : null;
+    const contains = r.contains ? transformTerm(r.contains, headScope) : null;
+    const key = keyTerm && !isElse ? transformSegment(keyTerm, headScope) : null;
+    const rest = restSegments.map((seg) => transformSegment(seg, headScope));
+    const initialBound = new Set();
+    if (args) args.forEach((a) => patternVars(a).forEach((v) => initialBound.add(v)));
+    const bound = checkBodySafety(body, initialBound);
+    checkNestedSafety(body);
+    if (value) checkNestedSafety(value);
+    // Head variables must be bound by the body (or arguments).
+    const headTerms = [value, contains, key, ...rest].filter(Boolean);
+    for (const term of headTerms) {
+      for (const name of termIO(term, bound).requires) {
+        if (!bound.has(name) && !initialBound.has(name)) {
+          throw unsafeErr(`var ${name.split('#')[0]} is unsafe`);
+        }
+      }
+    }
+    return {
+      body, value, contains, key, rest, args,
+      line: r.line, module: r.module, text: r.text,
+    };
+  };
+
+  const prepared = prepareOne(rule, false);
+  prepared.kind = kind;
+  prepared.path = path;
+  prepared.default = rule.default;
+  prepared.elseChain = [];
+  let elseRule = rule.else;
+  while (elseRule) {
+    prepared.elseChain.push(prepareOne(elseRule, true));
+    elseRule = elseRule.else;
+  }
+  return prepared;
+}
+
+export function compileProgram(modules, queryBody) {
+  const program = { modules, ruleSets: new Map(), tree: null, query: null, queryVars: [] };
+  const siblingsByPackage = new Map();
+  for (const mod of modules) {
+    const key = mod.package.join('.');
+    if (!siblingsByPackage.has(key)) siblingsByPackage.set(key, new Set());
+    for (const rule of mod.rules) siblingsByPackage.get(key).add(rule.name);
+  }
+  const contexts = modules.map((mod) => moduleContext(mod, program, siblingsByPackage));
+
+  // First pass: kinds and paths, so calls can resolve arity / functions.
+  // prepareRule also transforms bodies; call arity for sibling functions
+  // needs ruleSets, so pre-register function arities first.
+  for (let i = 0; i < modules.length; i++) {
+    const mod = modules[i];
+    for (const rule of mod.rules) {
+      if (!rule.args) continue;
+      const segments = [rule.name, ...rule.path.map((s) => groundValue(s))];
+      if (segments.includes(UNDEF)) continue;
+      const path = [...mod.package, ...segments];
+      const key = pathKey(path);
+      const existing = program.ruleSets.get(key);
+      if (existing && existing.kind === 'function' && existing.arity !== rule.args.length) {
+        throw compileErr(`function ${path.join('.')} arity mismatch`);
+      }
+      if (!existing) {
+        program.ruleSets.set(key, { path, kind: 'function', arity: rule.args.length, rules: [], defaultRule: null });
+      }
+    }
+  }
+
+  const preparedRules = [];
+  for (let i = 0; i < modules.length; i++) {
+    for (const rule of modules[i].rules) {
+      preparedRules.push(prepareRule(rule, contexts[i], program));
+    }
+  }
+
+  // Build rule sets and the document tree.
+  const root = { path: [], children: new Map(), ruleSet: null };
+  program.tree = root;
+  const nodeAt = (path) => {
+    let node = root;
+    for (const seg of path) {
+      const key = keyOf(seg);
+      if (!node.children.has(key)) {
+        node.children.set(key, { path: [...node.path, seg], children: new Map(), ruleSet: null });
+      }
+      node = node.children.get(key);
+    }
+    return node;
+  };
+  for (const mod of modules) nodeAt(mod.package);
+  for (const rule of preparedRules) {
+    const key = pathKey(rule.path);
+    let set = program.ruleSets.get(key);
+    if (!set) {
+      set = { path: rule.path, kind: rule.kind, rules: [], defaultRule: null, arity: rule.args?.length };
+      program.ruleSets.set(key, set);
+    }
+    if (set.kind !== rule.kind) {
+      throw compileErr(`rules at data.${rule.path.join('.')} must not conflict`);
+    }
+    if (rule.kind === 'function' && set.arity !== rule.args.length) {
+      throw compileErr(`function data.${rule.path.join('.')} arity mismatch`);
+    }
+    if (rule.default) {
+      if (set.defaultRule) throw compileErr(`multiple default rules at data.${rule.path.join('.')}`);
+      set.defaultRule = rule;
+    } else set.rules.push(rule);
+    nodeAt(rule.path).ruleSet = set;
+  }
+  // Complete/set/function rules cannot have sub-rules.
+  const checkTree = (node) => {
+    if (node.ruleSet && node.children.size > 0 &&
+        ['complete', 'set', 'function'].includes(node.ruleSet.kind)) {
+      throw compileErr(`rule data.${node.path.join('.')} conflicts with sub-rules`);
+    }
+    node.children.forEach(checkTree);
+  };
+  checkTree(root);
+
+  // Annotate function call arity for safety analysis.
+  const annotate = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(annotate); return; }
+    if (node.kind === 'call' && node.target?.kind === 'function') {
+      const set = program.ruleSets.get(pathKey(node.target.path));
+      if (!set || set.kind !== 'function') {
+        throw typeErr(`undefined function data.${node.target.path.join('.')}`);
+      }
+      node.arity = set.arity;
+      if (node.args.length !== set.arity && node.args.length !== set.arity + 1) {
+        throw typeErr(`function data.${node.target.path.join('.')} arity mismatch`);
+      }
+    }
+    for (const value of Object.values(node)) {
+      if (value && typeof value === 'object') annotate(value);
+    }
+  };
+  preparedRules.forEach((rule) => {
+    annotate(rule.body);
+    annotate(rule.value);
+    annotate(rule.contains);
+    rule.elseChain.forEach((e) => { annotate(e.body); annotate(e.value); });
+  });
+
+  checkRecursion(program, preparedRules);
+
+  // Query.
+  const queryCtx = { package: [], imports: new Map(), siblings: new Set(), program };
+  const declaredOriginals = new Map();
+  const queryScope = new Scope(queryCtx, { declaredOriginals });
+  const query = transformBody(queryBody, queryScope);
+  annotate(query);
+  checkBodySafety(query);
+  checkNestedSafety(query);
+  program.query = query;
+  const originals = new Set();
+  queryBody.forEach((lit) => shallowNames(lit, originals));
+  program.queryVars = [...originals].map((name) => ({
+    original: name,
+    renamed: declaredOriginals.get(name) ?? name,
+  }));
+  return program;
+}
+
+function referencedDataPaths(node, into = []) {
+  if (!node || typeof node !== 'object') return into;
+  if (Array.isArray(node)) { node.forEach((n) => referencedDataPaths(n, into)); return into; }
+  if (node.kind === 'ref' && node.head.kind === 'var' && node.head.name === 'data') {
+    const path = [];
+    for (const seg of node.path) {
+      const g = groundValue(seg);
+      if (g === UNDEF) break;
+      path.push(g);
+    }
+    into.push(path);
+  }
+  if (node.kind === 'call' && node.target?.kind === 'function') into.push(node.target.path);
+  for (const value of Object.values(node)) {
+    if (value && typeof value === 'object') referencedDataPaths(value, into);
+  }
+  return into;
+}
+const isPrefix = (a, b) => a.length <= b.length && a.every((seg, i) => keyOf(seg) === keyOf(b[i]));
+
+function checkRecursion(program, preparedRules) {
+  const sets = [...program.ruleSets.values()];
+  const edges = new Map(sets.map((s) => [pathKey(s.path), new Set()]));
+  for (const rule of preparedRules) {
+    const from = pathKey(rule.path);
+    const refs = [
+      ...referencedDataPaths(rule.body),
+      ...referencedDataPaths(rule.value),
+      ...referencedDataPaths(rule.contains),
+      ...rule.elseChain.flatMap((e) => [...referencedDataPaths(e.body), ...referencedDataPaths(e.value)]),
+    ];
+    for (const ref of refs) {
+      for (const set of sets) {
+        if (isPrefix(ref, set.path) || isPrefix(set.path, ref)) {
+          edges.get(from).add(pathKey(set.path));
+        }
+      }
+    }
+  }
+  const state = new Map(); // 0 unvisited, 1 in stack, 2 done
+  const stack = [];
+  const visit = (key) => {
+    state.set(key, 1);
+    stack.push(key);
+    for (const next of edges.get(key) ?? []) {
+      if (state.get(next) === 1) {
+        const set = program.ruleSets.get(next);
+        throw err('rego_recursion_error',
+          `rule data.${set.path.join('.')} is recursive: ${[...stack, next].map((k) => 'data.' + program.ruleSets.get(k).path.join('.')).join(' -> ')}`);
+      }
+      if (!state.get(next)) visit(next);
+    }
+    stack.pop();
+    state.set(key, 2);
+  };
+  for (const set of sets) if (!state.get(pathKey(set.path))) visit(pathKey(set.path));
+}
