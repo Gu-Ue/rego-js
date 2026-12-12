@@ -89,7 +89,11 @@ export function divNums(a, b) {
   if (db.sign === 0) throw builtinErr('div: divide by zero');
   if (da.sign === 0) return new Num('0');
   let numerator = da.coeff, denominator = db.coeff;
-  let exp = da.exp - db.exp;
+  const exp = da.exp - db.exp;
+  let gcd = numerator, remainder = denominator;
+  while (remainder !== 0n) [gcd, remainder] = [remainder, gcd % remainder];
+  numerator /= gcd;
+  denominator /= gcd;
   // Scale so we can test termination / produce digits.
   let d = denominator;
   while (d % 2n === 0n) d /= 2n;
@@ -100,20 +104,20 @@ export function divNums(a, b) {
     while (numerator % denominator !== 0n && scale < 100000) { numerator *= 10n; scale++; }
     return numFromDecimal(da.sign * db.sign, numerator / denominator, exp - scale);
   }
-  const digitsWanted = 34;
-  let scaled = numerator;
-  let scale = 0;
-  while (scaled.toString().length - denominator.toString().length < digitsWanted + 1) {
-    scaled *= 10n; scale++;
-  }
-  let q = scaled / denominator;
-  const r = scaled % denominator;
-  if (r * 2n >= denominator) q += 1n;
+  let magnitude = numerator.toString().length - denominator.toString().length;
+  if (magnitude >= 0 ? numerator < denominator * 10n ** BigInt(magnitude)
+    : numerator * 10n ** BigInt(-magnitude) < denominator) magnitude--;
+  const scale = 33 - magnitude;
+  if (scale >= 0) numerator *= 10n ** BigInt(scale);
+  else denominator *= 10n ** BigInt(-scale);
+  let q = numerator / denominator;
+  if ((numerator % denominator) * 2n >= denominator) q += 1n;
   return numFromDecimal(da.sign * db.sign, q, exp - scale);
 }
 export function remNums(a, b) {
   const da = decimalOf(a), db = decimalOf(b);
-  if (db.sign === 0) throw builtinErr('rem: divide by zero');
+  if (da.exp < 0 || db.exp < 0) throw builtinErr('rem: modulo on floating-point number');
+  if (db.sign === 0) throw builtinErr('rem: modulo by zero');
   const exp = Math.min(da.exp, db.exp);
   const x = signedCoeff(da, exp), y = signedCoeff(db, exp);
   const r = x % y; // BigInt % truncates toward zero, like Go
@@ -266,7 +270,7 @@ export function compare(a, b) {
 // Lookup a ground key in a composite value; UNDEF when absent.
 export function lookupValue(container, key) {
   if (Array.isArray(container)) {
-    if (key instanceof Num && isIntegerNum(key)) {
+    if (key instanceof Num && !/[eE]/.test(key.text) && isIntegerNum(key)) {
       const i = numToBigInt(key);
       if (i >= 0n && i < BigInt(container.length)) return container[Number(i)];
     }
@@ -319,7 +323,7 @@ export function textOf(v) {
 // ---- JSON -----------------------------------------------------------------
 // Parse JSON text exactly: numbers keep their text, repeated keys last-wins,
 // lone surrogate escapes become U+FFFD.
-export function parseJSON(text) {
+export function parseJSON(text, checkNumberRange = true) {
   let i = 0;
   const fail = (m) => { throw new Error(m + ' at offset ' + i); };
   const ws = () => { while (i < text.length && ' \t\r\n'.includes(text[i])) i++; };
@@ -398,7 +402,22 @@ export function parseJSON(text) {
     if (text.startsWith('false', i)) { i += 5; return false; }
     if (text.startsWith('null', i)) { i += 4; return null; }
     const m = /^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?/.exec(text.slice(i));
-    if (m) { i += m[0].length; return new Num(m[0]); }
+    if (m) {
+      i += m[0].length;
+      const number = new Num(m[0]);
+      if (checkNumberRange && m[3]) {
+        const { coeff, exp, sign } = decimalOf(number);
+        if (!Number.isFinite(exp)) throw new Error('invalid number: invalid float');
+        if (sign !== 0) {
+          const digits = coeff.toString();
+          const leading = digits.slice(0, 16);
+          const binaryExp = Math.floor(Math.log2(Number(leading)) +
+            (digits.length - leading.length + exp) * Math.log2(10)) + 1;
+          if (Math.abs(binaryExp) > 100000) throw new Error('invalid number: number too big');
+        }
+      }
+      return number;
+    }
     fail('unexpected character');
   }
   const v = parseValue();

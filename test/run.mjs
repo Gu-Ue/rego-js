@@ -40,7 +40,7 @@ const arith = [
   ['0.1 + 0.2', 0.3], ['1000000 * 1000000', 1000000000000],
   ['abs(-3)', 3], ['abs(3)', 3], ['ceil(1.2)', 2], ['ceil(-1.2)', -1],
   ['floor(1.8)', 1], ['floor(-1.2)', -2], ['round(2.5)', 3], ['round(2.4)', 2],
-  ['round(-2.5)', -2], ['1e3', 1000], ['1.5e-2', 0.015],
+  ['round(-2.5)', -3], ['1e3', 1000], ['1.5e-2', 0.015],
 ];
 for (const [expr, expected] of arith) {
   check(`arith ${expr}`, () => assert.equal(val(`x := ${expr}`) !== undefined && one(`x := ${expr}`).x, expected));
@@ -103,7 +103,7 @@ check('object non-string keys encoding', () => {
 });
 check('nested collection equality', () => assert.equal(val('{"a": {1, 2}} == {"a": {2, 1}}'), true));
 check('object duplicate key same value', () => assert.deepEqual(one('x := {"a": 1, "a": 1}').x, { a: 1 }));
-check('object duplicate key conflict', () => errCode('x := {"a": 1, "a": 2}', 'eval_conflict_error'));
+check('object duplicate literal key takes the last value', () => assert.deepEqual(one('x := {"a": 1, "a": 2}').x, { a: 2 }));
 check('keyword as field name', () => {
   assert.equal(val('input.default', { input: '{"default": 7}' }), 7);
   assert.equal(val('input.if', { input: '{"if": 8}' }), 8);
@@ -133,7 +133,7 @@ check('unsafe var alone', () => errCode('x', 'rego_unsafe_var_error'));
 check('in array binds', () => assert.deepEqual(binds('x in [2, 1]'), [{ x: 1 }, { x: 2 }]));
 check('in object k v', () => assert.deepEqual(binds('k, v in {"a": 1}'), [{ k: 'a', v: 1 }]));
 check('in set ground true', () => assert.equal(val('2 in {1, 2}'), true));
-check('in ground false undefined literal', () => undef('3 in [1, 2]'));
+check('in ground false captured as a query value', () => assert.equal(val('3 in [1, 2]'), false));
 check('in assigned boolean', () => assert.equal(one('x := 3 in [1, 2]').x, false));
 check('some declaration', () => assert.deepEqual(one('some x; x = 4'), { x: 4 }));
 check('some multiple', () => assert.deepEqual(one('some x, y; x = 1; y = 2'), { x: 1, y: 2 }));
@@ -282,7 +282,7 @@ check('ref head contains', () => {
   assert.deepEqual(modVal(m, 'data.test.a'), { b: [1, 2] });
 });
 check('rule kind conflict compile', () => {
-  errCode('data.test.p', 'rego_compile_error',
+  errCode('data.test.p', 'rego_type_error',
     { modules: ['package test\np := 1\np contains 2'] });
 });
 check('recursion error', () => {
@@ -407,7 +407,7 @@ const builtinCases = [
   ['max([1, 9, 3])', 9], ['min({4, 2, 8})', 2], ['sort([3, 1, 2])', [1, 2, 3]],
   ['sort({3, 1})', [1, 3]], ['array.concat([1], [2, 3])', [1, 2, 3]],
   ['array.slice([1, 2, 3, 4], 1, 3)', [2, 3]], ['array.reverse([1, 2])', [2, 1]],
-  ['array.flatten([1, [2, [3]], 4])', [1, 2, 3, 4]],
+  ['array.flatten([1, [2, [3]], 4])', [1, 2, [3], 4]],
   ['{1, 2} & {2, 3}', [2]], ['{1} | {2}', [1, 2]], ['{1, 2, 3} - {2}', [1, 3]],
   ['intersection({{1, 2}, {2, 3}})', [2]], ['union({{1}, {2, 1}})', [1, 2]],
   ['object.get({"a": 1}, "a", 9)', 1], ['object.get({"a": 1}, "b", 9)', 9],
@@ -473,7 +473,7 @@ check('json.is_valid false', () => assert.equal(one('x := json.is_valid("[1")').
 check('json.unmarshal invalid undefined', () => undef('x := json.unmarshal("nope")'));
 check('json.unmarshal invalid strict', () => errCode('x := json.unmarshal("nope")', 'eval_builtin_error', { strict: true }));
 check('json.filter', () => {
-  assert.deepEqual(one('x := json.filter({"a": {"b": 1, "c": 2}, "d": 3}, {"a": {"b": {}}})').x, { a: { b: 1 } });
+  assert.deepEqual(one('x := json.filter({"a": {"b": 1, "c": 2}, "d": 3}, ["/a/b"])').x, { a: { b: 1 } });
 });
 check('json.remove', () => {
   assert.deepEqual(one('x := json.remove({"a": {"b": 1, "c": 2}}, {["a", "b"]})').x, { a: { c: 2 } });
@@ -597,7 +597,10 @@ check('result row shape', () => {
   assert.deepEqual(row.expressions[0].location, { row: 1, column: 1 });
 });
 check('empty query one row', () => assert.equal(rows('').length, 1));
-check('false expression undefined', () => undef('false'));
+check('false expression captured alone and filtered in a body', () => {
+  assert.equal(val('false'), false);
+  undef('false; true');
+});
 check('true expression', () => assert.equal(val('true'), true));
 check('multiple literals newline separated', () => {
   assert.deepEqual(one('x := 1\ny := x + 1'), { x: 1, y: 2 });
@@ -622,6 +625,400 @@ deny contains msg if { not allow; msg := sprintf("denied for %s", [input.user.na
   assert.deepEqual(mod(m, 'x := data.authz',
     { input: '{"user":{"name":"zi","roles":["viewer"]}}' })[0].bindings.x,
     { allow: false, deny: ['denied for zi'] });
+});
+
+// ---- review regressions and boundary cases -----------------------------------
+check('single query captures false', () => assert.equal(val('1 == 2'), false));
+check('single query captures null', () => assert.equal(val('null'), null));
+check('query filters false when the expression iterates', () => {
+  assert.deepEqual(binds('input[i]', { input: '[false,true,null]' }), [{ i: 1 }, { i: 2 }]);
+});
+check('undefined propagates through nested collection terms', () => {
+  undef('x := [{"k": input.missing}]', { input: '{}' });
+});
+check('undefined comprehension output is skipped per iteration', () => {
+  assert.deepEqual(one('x := [v.k | some v in input]', { input: '[{},{"k":null},{}]' }).x, [null]);
+});
+check('implicit locals in all comprehension forms', () => {
+  assert.deepEqual(one('a := [x | x = [2,1][_]]; s := {y | y = [2,1][_]}; o := {k: v | v = {"a":1}[k]}'),
+    { a: [2, 1], s: [1, 2], o: { a: 1 } });
+});
+check('nested comprehension captures outer implicit local', () => {
+  assert.deepEqual(one('r := [[n + x | x = [1, 2][_]] | n = [10, 20][_]]'), { r: [[11, 12], [21, 22]] });
+});
+check('head comprehension captures its rule body variable', () => {
+  assert.deepEqual(modVal('package p\nr := [x | x = n] if { n = 7 }', 'data.p.r'), [7]);
+});
+check('comprehension captures an outer assignment reordered after it', () => {
+  assert.deepEqual(one('r := [n | true]; n = 2'), { n: 2, r: [2] });
+});
+check('a later declaration does not capture an earlier comprehension local', () => {
+  assert.deepEqual(one('r := [n | n = [1,2][_]]; n := 10'), { n: 10, r: [1, 2] });
+});
+check('comprehension conflicting object keys still error', () => {
+  errCode('r := {"k": x | x = [1,2][_]}', 'eval_conflict_error');
+});
+check('an unsafe comprehension output reports its variable', () => {
+  errCode('r := [x | true]', 'rego_unsafe_var_error');
+});
+check('array unification resolves variable pairs out of order', () => {
+  assert.deepEqual(one('[x, y] = [y, 1]'), { x: 1, y: 1 });
+});
+check('destructuring unification accepts anonymous placeholders', () => {
+  assert.deepEqual(one('[_, _] = input; x := 1', { input: '[1,2]' }), { x: 1 });
+});
+check('function bodies destructure bound parameters by unification', () => {
+  const m = 'package p\nf(a) := x if { [_, x] = a }';
+  assert.equal(modVal(m, 'data.p.f([1,2])'), 2);
+});
+check('unification rejects an ungrounded structural variable cycle', () => {
+  errCode('[x] = [y]', 'rego_unsafe_var_error');
+});
+check('a comparison can read a variable bound by its other operand', () => {
+  assert.deepEqual(binds('some i; i == input[i]', { input: '[3,1]' }), [{ i: 1 }]);
+});
+check('an unbound variable in negation is unsafe', () => {
+  errCode('not input[x]', 'rego_unsafe_var_error');
+});
+check('future not supports explicit bodies with scoped variables', () => {
+  const m = 'package p\nimport future.keywords.not\nr if { not { some x in input; x > 2 } }';
+  assert.equal(modVal(m, 'data.p.r', { input: '[1,2]' }), true);
+  undef('data.p.r', { modules: [m], input: '[1,3]' });
+});
+check('future not keeps undefined call arguments inside negation', () => {
+  const rule = 'r if { not is_number(input.missing) }';
+  undef('data.p.r', { modules: ['package p\n' + rule], input: '{}' });
+  assert.equal(modVal('package p\nimport future.keywords.not\n' + rule, 'data.p.r', { input: '{}' }), true);
+});
+check('base JSON paths accept numeric object keys and string array indices', () => {
+  const data = '{"1":"one","a":[1,2],"b":{"1.0":"decimal"}}';
+  assert.equal(val('data[1]', { data }), 'one');
+  assert.equal(val('data.a["01"]', { data }), 2);
+  assert.equal(val('data.b[1.0]', { data }), 'decimal');
+  undef('data.b[1]', { data });
+});
+check('local array indexing rejects an exponent spelling', () => {
+  undef('[1,2][1e0]');
+  assert.equal(val('[1,2][1.0]'), 2);
+});
+check('a ref head can use a sibling rule as an index', () => {
+  const m = 'package p\nk := "a"\nr[k].v := 1';
+  assert.deepEqual(modVal(m, 'data.p.r'), { a: { v: 1 } });
+});
+check('ground numeric rule refs keep their index spelling', () => {
+  const modules = ['package p\nr[1] := "one"'];
+  assert.equal(val('data.p.r[1]', { modules }), 'one');
+  undef('data.p.r[1.0]', { modules });
+});
+check('known dynamic dispatch avoids an unrelated recursion edge', () => {
+  const modules = [
+    'package p\nr := data[k].v if k := "q"',
+    'package q\nv := 7',
+  ];
+  assert.equal(val('data.p.r', { modules }), 7);
+});
+check('a ref-head expression still participates in recursion checking', () => {
+  errCode('true', 'rego_recursion_error', { modules: ['package p\nr[r.a].a := 1'] });
+});
+check('an unbound ref-head key is unsafe', () => {
+  errCode('data.p.r', 'rego_unsafe_var_error', { modules: ['package p\nr[k] := 1'] });
+});
+check('dynamic and ground ref heads accumulate the same set', () => {
+  const m = 'package p\nr[k] contains 1 if { k := "a" }\nr.a contains 2';
+  assert.deepEqual(modVal(m, 'data.p.r'), { a: [1, 2] });
+});
+check('overlapping dynamic ref-head paths report an object key conflict', () => {
+  const modules = ['package p\nr[k].v := 1 if k := "a"\nr[k].v.x := 2 if k := "a"'];
+  assert.throws(() => rows('data.p.r', { modules }), {
+    code: 'eval_conflict_error', message: 'object keys must be unique',
+  });
+});
+check('partial object and general ref heads can define disjoint subpaths', () => {
+  const m = 'package p\nr[k] := 1 if k := "a"\nr[k].x := 2 if k := "b"';
+  assert.deepEqual(modVal(m, 'data.p.r'), { a: 1, b: { x: 2 } });
+});
+check('ground lookup skips conflicting sibling keys in a dynamic ref', () => {
+  const m = 'package p\nr[k].x := 1 if k := "a"\nr[k].x := 2 if k := "a"\nr[k].x := 3 if k := "b"';
+  assert.equal(modVal(m, 'data.p.r.b.x'), 3);
+});
+check('virtual extent keeps base data on a colliding key', () => {
+  const m = 'package p\nk := "virtual"';
+  assert.deepEqual(modVal(m, 'data.p', { data: '{"p":{"k":"base"}}' }), { k: 'base' });
+});
+check('a direct virtual lookup is independent of its base-backed extent', () => {
+  const modules = ['package p\nk := "virtual"'];
+  const data = '{"p":{"k":"base"}}';
+  assert.equal(val('data.p.k', { modules, data }), 'virtual');
+  assert.deepEqual(one('a := data.p; b := data.p.k', { modules, data }), { a: { k: 'base' }, b: 'virtual' });
+});
+check('with a base leaf replacement updates ancestor lookups', () => {
+  assert.deepEqual(val('data.b with data.b.a as 3 with data.b.c as 4', { data: '{"b":{"a":1,"b":2}}' }),
+    { a: 3, b: 2, c: 4 });
+});
+check('with replaces a virtual object with ground bracket heads', () => {
+  const m = 'package p\nr["a"] := 1\nr["b"] := 2';
+  assert.deepEqual(modVal(m, 'data.p.r with data.p.r as {"a":3}'), { a: 3 });
+});
+check('with preserves sets in data replacements', () => {
+  assert.equal(val('data.b[1] with data.b as {1}'), 1);
+});
+check('with rejects a descendant of a complete virtual document', () => {
+  const modules = ['package p\nr := {"a":1}'];
+  assert.throws(() => rows('data.p.r with data.p.r.a as 3', { modules }), {
+    code: 'rego_compile_error', message: 'with keyword cannot partially replace virtual document(s)',
+  });
+});
+check('with rejects mocking the walk relation', () => {
+  errCode('walk([1], x) with walk as 2', 'rego_compile_error');
+});
+check('a replacement function calls originals under other mocks', () => {
+  const modules = ['package p\nf(x) := count(x)'];
+  assert.equal(val('sum([1,2]) with sum as data.p.f with count as 9', { modules }), 2);
+});
+check('with a mock still evaluates undefined function arguments', () => {
+  undef('count(input.missing) with count as 42', { input: '{}' });
+});
+check('with a mock preserves bindings from function arguments', () => {
+  assert.deepEqual(binds('r := count(input[i]) with count as 42', { input: '[[],[]]' }),
+    [{ i: 0, r: 42 }, { i: 1, r: 42 }]);
+});
+check('with a replacement function requires matching arity', () => {
+  errCode('count([]) with count as array.concat', 'rego_type_error');
+});
+check('with value refs bind indices in the original context', () => {
+  assert.deepEqual(binds('r := input with input as input[i]', { input: '["a","b"]' }),
+    [{ i: 0, r: 'a' }, { i: 1, r: 'b' }]);
+});
+check('complete conflict lists values and source lines', () => {
+  assert.throws(() => mod('package p\nr := 1\nr := 2', 'data.p.r'), {
+    code: 'eval_conflict_error',
+    message: 'rule data.p.r produced conflicting values:\n  1 at module-0.rego:2\n  2 at module-0.rego:3',
+  });
+});
+check('an undefined primary rule value falls through else', () => {
+  assert.equal(modVal('package p\ndefault r := 0\nr := input.missing else := 2', 'data.p.r'), 2);
+});
+check('an undefined default-function argument short-circuits', () => {
+  undef('data.p.f(input.x)', { modules: ['package p\ndefault f(_) := 1'], input: '{}' });
+});
+check('a function pattern matches a nested argument', () => {
+  assert.equal(modVal('package p\nf({"a": [_, x]}) := x', 'data.p.f({"a": [1, 2]})'), 2);
+});
+check('a ref inside a default value is invalid', () => {
+  errCode('data.p.r', 'rego_parse_error', { modules: ['package p\ndefault r := [input.x]'] });
+});
+check('conflicting defaults report their locations', () => {
+  assert.throws(() => mod('package p\ndefault r := 1\ndefault r := 2', 'data.p.r'), {
+    code: 'rego_type_error', message: 'multiple default rules data.p.r found at module-0.rego:2, module-0.rego:3',
+  });
+});
+check('overloaded functions report a conflicting rule', () => {
+  errCode('true', 'rego_type_error', { modules: ['package p\nf(x) := 1\nf(x, y) := 2'] });
+});
+check('function conflict includes the producing definitions', () => {
+  assert.throws(() => mod('package p\nf(x) := 1\nf(x) := 2', 'data.p.f(0)'), {
+    code: 'eval_conflict_error',
+    message: 'function data.p.f produced conflicting values for the same inputs:\n  1 at module-0.rego:2\n  2 at module-0.rego:3',
+  });
+});
+check('mixed rule kinds report a type error', () => {
+  assert.throws(() => mod('package p\nr := 1\nr contains 2', 'data.p.r'), {
+    code: 'rego_type_error', message: 'conflicting rules data.p.r found',
+  });
+});
+check('a keyword can head a dotted rule reference', () => {
+  const m = 'package p\nnot.a := 1\nr := not.a';
+  assert.equal(modVal(m, 'data.p.r'), 1);
+});
+check('keyword references can immediately follow a rule or literal', () => {
+  const m = 'package p\nx := 1\nif.a := 2\nwith.a := 2\nr if { if.a == x + 1\nwith.a == 2 }';
+  assert.equal(modVal(m, 'data.p.r'), true);
+});
+check('key-value membership chains associate to the left', () => {
+  assert.equal(val('1, 2 in [2] in [false, true]'), true);
+});
+check('v1 imports can coexist with aliased bracket imports', () => {
+  const m = 'package p\nimport rego.v1\nimport future.keywords.every\nimport input["rule-name"] as rule\nr if every x in rule { x > 0 }';
+  assert.equal(modVal(m, 'data.p.r', { input: '{"rule-name":[1,2]}' }), true);
+});
+check('special imports reject unknown paths and aliases', () => {
+  for (const statement of ['import rego.v42', 'import rego.v1 as v', 'import future.other',
+    'import future.keywords.missing', 'import future.keywords.in as i', 'import data.m as input']) {
+    errCode('true', 'rego_parse_error', { modules: ['package p\n' + statement] });
+  }
+});
+check('unknown builtin reports its fully qualified name', () => {
+  assert.throws(() => rows('x := missing.library(1)'), {
+    code: 'rego_type_error', message: 'undefined function missing.library',
+  });
+});
+check('strict keeps the first builtin failure across alternatives', () => {
+  assert.throws(() => rows('x := input[_]; y := 1 / x; z := count(x)', { input: '[0,1]', strict: true }), {
+    code: 'eval_builtin_error', message: 'div: divide by zero',
+  });
+});
+check('remainder rejects fractional operands and identifies modulo by zero', () => {
+  assert.throws(() => rows('x := 1.5 % 1', { strict: true }), {
+    code: 'eval_builtin_error', message: 'rem: modulo on floating-point number',
+  });
+  assert.throws(() => rows('x := 1 % 0', { strict: true }), {
+    code: 'eval_builtin_error', message: 'rem: modulo by zero',
+  });
+});
+check('division reduces a terminating fraction before rounding', () => {
+  assert.equal(one('x := 3 / 6').x, 0.5);
+  assert.ok(rego({ query: 'x := 3 / 3e40' }).includes('"x":0.0000000000000000000000000000000000000001'));
+});
+check('recurring division uses 34 significant digits', () => {
+  assert.ok(rego({ query: 'x := 2 / 3' }).includes('"x":0.6666666666666666666666666666666667'));
+});
+check('regex validity follows RE2 for backreferences and lookahead', () => {
+  assert.deepEqual(one('a := regex.is_valid(`(a)\\1`); b := regex.is_valid("(?=a)"); c := regex.is_valid(input)',
+    { input: '1', strict: true }), { a: false, b: false, c: false });
+});
+check('regex replace omits empty matches adjacent to a match and uses named groups', () => {
+  assert.equal(one('x := regex.replace("ab", "(?P<letter>a*)", "<$letter>")').x, '<a>b<>');
+});
+check('regex split excludes captured delimiters', () => {
+  assert.deepEqual(one('x := regex.split("(-)", "a-b")').x, ['a', 'b']);
+});
+check('glob delimiters must be single Unicode code points', () => {
+  errCode('x := glob.match("*", input, "abc")', 'eval_type_error', { input: '["ab"]', strict: true });
+  assert.equal(val('glob.match("?", ["😀"], "é")'), true);
+});
+check('glob uses Unicode code points for wildcard matching', () => {
+  assert.equal(val('glob.match("?", null, "😀")'), true);
+});
+check('a decimal can begin with a dot', () => {
+  assert.equal(one('x := .25 + .25').x, 0.5);
+});
+check('json unmarshal rejects numbers outside the Rego exponent range', () => {
+  undef('x := json.unmarshal(`{"a":[1e40000]}`)');
+  assert.equal(val('json.is_valid(`{"a":[1e40000]}`)'), true);
+});
+check('negative halfway values round away from zero', () => {
+  assert.equal(one('x := round(-0.5)').x, -1);
+});
+check('positive range step works in both directions', () => {
+  assert.deepEqual(one('x := numbers.range_step(6, 1, 2)').x, [6, 4, 2]);
+  assert.throws(() => rows('x := numbers.range_step(6, 1, -2)', { strict: true }), {
+    code: 'eval_builtin_error', message: 'numbers.range_step: step must be a positive integer',
+  });
+});
+check('builtin operand errors match OPA codes and messages', () => {
+  assert.throws(() => rows('x := {1} - input', { input: '1', strict: true }), {
+    code: 'eval_type_error', message: 'minus: operand 2 must be set but got number',
+  });
+  assert.throws(() => rows('x := numbers.range(0, input)', { input: '1.5', strict: true }), {
+    code: 'eval_type_error', message: 'numbers.range: operand 2 must be integer number but got floating-point number',
+  });
+  assert.throws(() => rows('x := object.filter({}, input)', { input: 'null', strict: true }), {
+    code: 'eval_type_error', message: 'object.filter: operand 2 must be one of {object, set, array} but got null',
+  });
+});
+check('to_number accepts null and distinguishes invalid and non-finite strings', () => {
+  assert.equal(one('x := to_number(null)').x, 0);
+  assert.throws(() => rows('x := to_number("bad")', { strict: true }), {
+    code: 'eval_builtin_error', message: 'to_number: strconv.ParseFloat: parsing "bad": invalid syntax',
+  });
+  errCode('x := to_number("iNf")', 'eval_type_error', { strict: true });
+});
+check('format_int truncates toward zero and reports an invalid base', () => {
+  assert.equal(one('x := format_int(-15.9, 16)').x, '-f');
+  assert.equal(one('x := format_int(18446744073709551617, 16)').x, '10000000000000001');
+  assert.throws(() => rows('x := format_int(1.5, 3)', { strict: true }), {
+    code: 'eval_type_error', message: 'format_int: operand 2 must be one of {2, 8, 10, 16}',
+  });
+});
+check('index searches reject an empty needle', () => {
+  for (const name of ['indexof', 'indexof_n']) {
+    undef('x := ' + name + '("abc", "")');
+    assert.throws(() => rows('x := ' + name + '("abc", "")', { strict: true }), {
+      code: 'eval_builtin_error', message: name + ': empty search character',
+    });
+  }
+});
+check('E is an exa suffix when no exponent digits follow it', () => {
+  assert.deepEqual(one('a := units.parse("5E") == 5e18; b := units.parse_bytes("5e") == 5e18'),
+    { a: true, b: true });
+});
+check('array.slice clamps negative indices at zero', () => {
+  assert.deepEqual(one('x := array.slice([1,2,3], -1, 2); y := array.slice([1,2,3], -2, -1)'),
+    { x: [1, 2], y: [] });
+});
+check('array.flatten removes one layer', () => {
+  assert.deepEqual(one('x := array.flatten([[[1]], [2, [3]]])').x, [[1], 2, [3]]);
+});
+check('object filter and remove accept object keys', () => {
+  assert.deepEqual(one('x := object.filter({"a": 1, "b": 2}, {"b": false}); y := object.remove({"a": 1}, {})'),
+    { x: { b: 2 }, y: { a: 1 } });
+});
+check('object.subset recognizes contiguous arrays and sets of array elements', () => {
+  assert.deepEqual(one('a := object.subset([1,2,3], [2,3]); b := object.subset([1,2,3], [1,3]); c := object.subset([1,2,3], {1,3})'),
+    { a: true, b: false, c: true });
+});
+check('walk enumerates nested paths with anonymous output', () => {
+  assert.deepEqual(one('r := [x | walk({"a":[null]}, [_, x])]').r, [{ a: [null] }, [null], null]);
+});
+check('ordering over unicode strings uses code points', () => {
+  assert.deepEqual(one('x := sort(["😀", "\\uE000", "a"])').x, ['a', '\uE000', '😀']);
+});
+check('composite object keys support refs and semantic equality', () => {
+  assert.equal(val('{[1,"a"]: 7}[[1.0,"a"]]'), 7);
+  assert.equal(val('{[1]: {true}} == {[1e0]: {true}}'), true);
+});
+check('literal duplicate keys take the last value and retain the first spelling', () => {
+  assert.ok(rego({ query: 'x := {1.0: "first", 1: "last"}' }).includes('[1.0,"last"]'));
+});
+check('object keys that collide only during evaluation still conflict', () => {
+  errCode('k := "a"; x := {k: 1, "a": 2}', 'eval_conflict_error');
+});
+check('sprintf hex precision counts bytes and string width counts runes', () => {
+  assert.equal(one('x := sprintf("%.2X|%2s", ["é日", "😀"])').x, 'C3A9| 😀');
+});
+check('regex find count zero returns zero results', () => {
+  assert.deepEqual(one('x := regex.find_n("a", "abc", 0)').x, []);
+});
+check('regex template uses delimited regular expressions', () => {
+  assert.deepEqual(one('a := regex.template_match("id:{[0-9]+}", "id:12", "{", "}"); b := regex.template_match("id:{[0-9]+}", "id:ab", "{", "}")'),
+    { a: true, b: false });
+});
+check('empty glob delimiter list uses dot and null disables delimiters', () => {
+  assert.deepEqual(one('a := glob.match("*", [], "a.b"); b := glob.match("*", null, "a.b")'), { a: false, b: true });
+});
+check('json.is_valid returns false for a non-string dynamic value', () => {
+  assert.equal(one('x := json.is_valid(input)', { input: '1', strict: true }).x, false);
+});
+check('json marshal indent enables pretty output and prefix applies to first line', () => {
+  assert.equal(one('x := json.marshal_with_options([1], {"indent":"  ","prefix":">"})').x, '>[\n>  1\n>]');
+});
+check('json marshal uses compact JSON text for composite keys', () => {
+  assert.equal(one('x := json.marshal({[1,2]: "array", {"a":1,"b":2}: "object"})').x,
+    '{"[1,2]":"array","{\\"a\\":1,\\"b\\":2}":"object"}');
+});
+check('json marshal options rejects an unknown key', () => {
+  errCode('x := json.marshal_with_options([], input)', 'eval_type_error',
+    { input: '{"unknown":true}', strict: true });
+});
+check('json filter rejects a non-path operand', () => {
+  errCode('x := json.filter({"a": 1}, input)', 'eval_type_error', { input: '{"a":{}}', strict: true });
+});
+check('json filter and remove parse slash paths against original array indices', () => {
+  const input = '{"a":[0,1,2,3],"b":{"a/b":9}}';
+  assert.deepEqual(one('x := json.filter(input, ["/a/1", "/a/3", "/b/a~1b"])', { input }).x,
+    { a: [1, 3], b: { 'a/b': 9 } });
+  assert.deepEqual(one('x := json.remove(input, ["/a/1", "/a/2"])', { input }).x, { a: [0, 3], b: { 'a/b': 9 } });
+});
+check('json patch inserts at an array offset and appends at dash', () => {
+  assert.deepEqual(one('x := json.patch([1,3], [{"op":"add","path":"/1","value":2},{"op":"add","path":"/-","value":4}])').x,
+    [1, 2, 3, 4]);
+});
+check('json patch missing values and missing remove paths are undefined', () => {
+  undef('x := json.patch({}, [{"op":"add","path":"/a"}])');
+  undef('x := json.patch({}, [{"op":"remove","path":"/a"}])');
+});
+check('json patch accepts path arrays to locate a set member', () => {
+  assert.deepEqual(one('x := json.patch({"s":{1,2}}, [{"op":"remove","path":["s",1]}])').x, { s: [2] });
 });
 
 console.log(`\n${passed} passed, ${failed} failed, ${passed + failed} total assertions`);

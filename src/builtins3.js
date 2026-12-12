@@ -2,9 +2,9 @@
 // time, graphs, and JSON Patch.
 import {
   Num, Obj, SetV, UNDEF, objOf, setOf, typeName, keyOf, equal,
-  utf8Encode, utf8Decode, lookupValue, builtinErr, evalTypeErr, numToBigInt,
+  utf8Encode, utf8Decode, lookupValue, builtinErr,
 } from './value.js';
-import { def, need, needStr, needArr, needObj, needInt, numOf, setAtPath } from './builtins.js';
+import { def, need, needStr, needArr, needObj, needInt, numOf, parseJSONPath } from './builtins.js';
 import { base64UrlDecodeBytes, b64Encode } from './builtins2.js';
 
 // ---- hashes (pure JS) ------------------------------------------------------------
@@ -385,67 +385,81 @@ def('graph.reachable_paths', 2, (args) => {
 });
 
 // ---- JSON Patch (RFC 6902) ---------------------------------------------------------------
-function pointerSegments(pointer, name) {
-  if (pointer === '') return [];
-  if (!pointer.startsWith('/')) throw builtinErr(`${name}: invalid JSON pointer`);
-  return pointer.slice(1).split('/').map((seg) => {
-    const unescaped = seg.replace(/~1/g, '/').replace(/~0/g, '~');
-    return /^[0-9]+$/.test(unescaped) ? new Num(unescaped) : unescaped;
-  });
+function patchArrayIndex(key, length) {
+  if (key === '-') return length;
+  const text = key instanceof Num ? key.text : key;
+  return typeof text === 'string' && /^(0|[1-9]\d*)$/.test(text) ? Number(text) : -1;
 }
 function getAtPointer(doc, segments) {
   let cur = doc;
   for (const seg of segments) {
-    cur = lookupValue(cur, seg);
+    const key = Array.isArray(cur) ? numOf(patchArrayIndex(seg, cur.length)) : seg;
+    cur = lookupValue(cur, key);
     if (cur === UNDEF) return UNDEF;
   }
   return cur;
 }
-function removeAtPointer(doc, segments) {
-  if (segments.length === 0) return UNDEF;
+function editAtPointer(doc, segments, op, value) {
+  if (segments.length === 0) return op === 'remove' ? UNDEF : value;
   const [head, ...rest] = segments;
+  const inserting = op === 'add' && rest.length === 0;
+  const missing = () => builtinErr('json.patch: path does not exist');
+  if (Array.isArray(doc)) {
+    const index = patchArrayIndex(head, doc.length);
+    if (index < 0 || index > doc.length || (index === doc.length && !inserting)) throw missing();
+    const out = [...doc];
+    if (inserting) out.splice(index, 0, value);
+    else if (op === 'remove' && rest.length === 0) out.splice(index, 1);
+    else out[index] = editAtPointer(doc[index], rest, op, value);
+    return out;
+  }
+  const child = lookupValue(doc, head);
+  if (child === UNDEF && !inserting) throw missing();
+  const edited = editAtPointer(child, rest, op, value);
   if (doc instanceof Obj) {
-    const pairs = [];
-    for (const [k, v] of doc.pairs) {
-      if (equal(k, head)) { if (rest.length) pairs.push([k, removeAtPointer(v, rest)]); }
-      else pairs.push([k, v]);
-    }
+    const pairs = doc.pairs.filter(([key]) => !equal(key, head));
+    if (edited !== UNDEF) pairs.push([head, edited]);
     return objOf(pairs);
   }
-  if (Array.isArray(doc) && head instanceof Num) {
-    const i = Number(numToBigInt(head));
-    if (rest.length === 0) return doc.filter((_, j) => j !== i);
-    return doc.map((el, j) => (j === i ? removeAtPointer(el, rest) : el));
+  if (doc instanceof SetV) {
+    if (inserting && !equal(head, value)) {
+      throw builtinErr('json.patch: set path and value must match');
+    }
+    const items = doc.elems.filter((item) => !equal(item, head));
+    if (edited !== UNDEF) items.push(edited);
+    return setOf(items);
   }
-  return doc;
+  throw missing();
 }
 def('json.patch', 2, (args) => {
   let doc = args[0];
   const patches = needArr('json.patch', args, 1);
   for (const patch of patches) {
-    if (!(patch instanceof Obj)) throw evalTypeErr('json.patch: operand 2 must be array of objects');
+    if (!(patch instanceof Obj)) {
+      throw builtinErr('json.patch: must be an array of JSON-Patch objects, but at least one element is not an object');
+    }
     const op = lookupValue(patch, 'op');
     const path = lookupValue(patch, 'path');
-    if (typeof op !== 'string' || typeof path !== 'string') {
-      throw builtinErr('json.patch: patch must have string op and path');
+    if (path === UNDEF) throw builtinErr("json.patch: missing required attribute 'path'");
+    if (op === UNDEF) throw builtinErr("json.patch: missing required attribute 'op'");
+    if (typeof op !== 'string') {
+      throw builtinErr("json.patch: attribute 'op' must be a string but found: " + typeName(op));
     }
-    const segments = pointerSegments(path, 'json.patch');
+    const segments = parseJSONPath('json.patch', path);
     const value = lookupValue(patch, 'value');
-    if (op === 'add' || op === 'replace') {
-      if (op === 'replace' && getAtPointer(doc, segments) === UNDEF) {
-        throw builtinErr('json.patch: replace path does not exist');
-      }
-      doc = segments.length === 0 ? value : setAtPath(doc, segments, value);
-    } else if (op === 'remove') {
-      doc = removeAtPointer(doc, segments);
+    if (['add', 'replace', 'test'].includes(op) && value === UNDEF) {
+      throw builtinErr("json.patch: missing required attribute 'value'");
+    }
+    if (op === 'add' || op === 'replace' || op === 'remove') {
+      doc = editAtPointer(doc, segments, op, value);
     } else if (op === 'move' || op === 'copy') {
       const from = lookupValue(patch, 'from');
-      if (typeof from !== 'string') throw builtinErr('json.patch: move/copy requires from');
-      const fromSegments = pointerSegments(from, 'json.patch');
+      if (from === UNDEF) throw builtinErr("json.patch: missing required attribute 'from'");
+      const fromSegments = parseJSONPath('json.patch', from);
       const moved = getAtPointer(doc, fromSegments);
       if (moved === UNDEF) throw builtinErr('json.patch: from path does not exist');
-      if (op === 'move') doc = removeAtPointer(doc, fromSegments);
-      doc = segments.length === 0 ? moved : setAtPath(doc, segments, moved);
+      if (op === 'move') doc = editAtPointer(doc, fromSegments, 'remove');
+      doc = editAtPointer(doc, segments, 'add', moved);
     } else if (op === 'test') {
       const actual = getAtPointer(doc, segments);
       if (actual === UNDEF || !equal(actual, value)) throw builtinErr('json.patch: test operation failed');

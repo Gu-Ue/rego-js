@@ -2,7 +2,7 @@
 // units, networking, hashes, JWT, civil time, graphs, JSON Patch.
 import {
   Num, Obj, SetV, UNDEF, objOf, setOf, emptyObj, typeName, keyOf, equal,
-  textOf, codePoints, utf8Encode, utf8Decode, lookupValue, entriesOf,
+  textOf, quoteString, codePoints, utf8Encode, utf8Decode, lookupValue, entriesOf,
   builtinErr, evalTypeErr, isIntegerNum, numToBigInt,
 } from './value.js';
 import { def, need, needStr, needArr, needObj, needInt, numOf, setAtPath } from './builtins.js';
@@ -142,7 +142,7 @@ def('uri.is_valid', 1, (args) => {
 
 // ---- regex (host RegExp; RE2 differences documented in README) ----------------
 export function compileRegex(pattern, name) {
-  let flags = '';
+  let flags = 'u';
   let p = pattern.replace(/\(\?P<([A-Za-z_][A-Za-z0-9_]*)>/g, '(?<$1>');
   p = p.replace(/^\(\?([imsU]+)\)/, (_, f) => {
     if (f.includes('i')) flags += 'i';
@@ -151,6 +151,14 @@ export function compileRegex(pattern, name) {
     return '';
   });
   p = p.replace(/\(\?([ims]+):/g, '(?:'); // inline flag groups approximated
+  p = p.replace(/\\[\s\S]|\[(?:\\[\s\S]|[^\]\\])*\]|\(\?(?:[=!]|<[=!])|\$/g, (token) => {
+    if (/^\\[1-9]$|^\\k$|^\(\?/.test(token)) {
+      throw builtinErr(name + ': invalid escape or unsupported regexp operator ' + quoteString(token));
+    }
+    if (token === '\\A') return '(?<![\\s\\S])';
+    if (token === '\\z' || (token === '$' && !flags.includes('m'))) return '(?![\\s\\S])';
+    return token;
+  });
   try { return new RegExp(p, flags); }
   catch (e) { throw builtinErr(`${name}: error parsing regexp: ${e.message}`); }
 }
@@ -162,13 +170,13 @@ def('regex.is_valid', 1, (args) => {
 });
 function findAll(pattern, s, n, name) {
   const re = compileRegex(pattern, name);
-  const global = new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g');
+  const global = new RegExp(re.source, re.flags + 'g');
   const out = [];
-  let m;
-  while ((m = global.exec(s)) !== null) {
-    out.push(m);
-    if (n >= 0 && out.length >= n) break;
-    if (m[0] === '') global.lastIndex++;
+  let match, previousEnd = -1;
+  while ((n < 0 || out.length < n) && (match = global.exec(s)) !== null) {
+    if (match[0] !== '' || match.index !== previousEnd) out.push(match);
+    previousEnd = global.lastIndex;
+    if (match[0] === '') global.lastIndex += s.codePointAt(global.lastIndex) > 0xffff ? 2 : 1;
   }
   return out;
 }
@@ -185,47 +193,61 @@ def('regex.find_all_string_submatch_n', 3, (args) => {
     .map((m) => [...m].map((g) => g ?? ''));
 });
 def('regex.split', 2, (args) => {
-  const re = compileRegex(needStr('regex.split', args, 0), 'regex.split');
-  return needStr('regex.split', args, 1).split(re);
+  const pattern = needStr('regex.split', args, 0), s = needStr('regex.split', args, 1);
+  const out = [];
+  let start = 0;
+  for (const match of findAll(pattern, s, -1, 'regex.split')) {
+    if (match[0] === '' && (match.index === 0 || match.index === s.length)) continue;
+    out.push(s.slice(start, match.index));
+    start = match.index + match[0].length;
+  }
+  if (s.length || pattern) out.push(s.slice(start));
+  return out;
 });
 def('regex.replace', 3, (args) => {
   const s = needStr('regex.replace', args, 0);
-  const re = compileRegex(needStr('regex.replace', args, 1), 'regex.replace');
+  const pattern = needStr('regex.replace', args, 1);
   const repl = needStr('regex.replace', args, 2);
-  const global = new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g');
-  return s.replace(global, (...matchArgs) => {
-    const groups = matchArgs[matchArgs.length - 1];
-    const named = typeof groups === 'object' ? groups : {};
-    return repl.replace(/\$(\$|\d+|\{[^}]+\})/g, (_, ref) => {
+  let out = '', start = 0;
+  for (const match of findAll(pattern, s, -1, 'regex.replace')) {
+    out += s.slice(start, match.index);
+    out += repl.replace(/\$(\$|\{[\p{L}\p{Nd}_]+\}|[\p{L}\p{Nd}_]+)/gu, (_, ref) => {
       if (ref === '$') return '$';
-      if (ref.startsWith('{')) {
-        const key = ref.slice(1, -1);
-        if (/^\d+$/.test(key)) return matchArgs[Number(key)] ?? '';
-        return named[key] ?? '';
-      }
-      return matchArgs[Number(ref)] ?? '';
+      const key = ref.startsWith('{') ? ref.slice(1, -1) : ref;
+      return /^(0|[1-9]\d*)$/.test(key) ? match[Number(key)] ?? '' : match.groups?.[key] ?? '';
     });
-  });
+    start = match.index + match[0].length;
+  }
+  return out + s.slice(start);
 });
-def('regex.template_match', 3, (args) => {
-  const template = needStr('regex.template_match', args, 0);
-  const delims = needArr('regex.template_match', args, 1);
-  const value = needStr('regex.template_match', args, 2);
-  const [open, close] = delims.map((d) => (typeof d === 'string' ? d : ''));
+def('regex.template_match', 4, (args) => {
+  const name = 'regex.template_match';
+  const template = needStr(name, args, 0), value = needStr(name, args, 1);
+  const open = needStr(name, args, 2), close = needStr(name, args, 3);
+  for (const [label, delim] of [['start', open], ['end', close]]) {
+    const length = utf8Encode(delim).length;
+    if (length !== 1) throw builtinErr(name + ': ' + label +
+      ' delimiter has to be exactly one character long but is ' + length + ' long');
+  }
   const escapeRe = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   let pattern = '^';
-  let rest = template;
-  for (;;) {
-    const at = open ? rest.indexOf(open) : -1;
-    if (at < 0) { pattern += escapeRe(rest); break; }
-    pattern += escapeRe(rest.slice(0, at));
-    const end = rest.indexOf(close, at + open.length);
-    if (end < 0) { pattern += escapeRe(rest.slice(at)); break; }
-    pattern += '.+?';
-    rest = rest.slice(end + close.length);
+  let depth = 0, start = 0, groupStart = 0;
+  for (let i = 0; i < template.length; i++) {
+    if (template[i] === open) {
+      if (depth++ === 0) {
+        pattern += escapeRe(template.slice(start, i));
+        groupStart = i + 1;
+      }
+    } else if (template[i] === close) {
+      if (depth === 0) throw builtinErr(name + ': unbalanced braces in ' + quoteString(template));
+      if (--depth === 0) {
+        pattern += '(?:' + template.slice(groupStart, i) + ')';
+        start = i + 1;
+      }
+    }
   }
-  pattern += '$';
-  return new RegExp(pattern, 's').test(value);
+  if (depth !== 0) throw builtinErr(name + ': unbalanced braces in ' + quoteString(template));
+  return compileRegex(pattern + escapeRe(template.slice(start)) + '$', name).test(value);
 });
 def('regex.globs_match', 2, (args) => {
   // Basic intersection check for literal / .* patterns (documented limit).
@@ -275,17 +297,25 @@ function globToRegexSource(pattern, delimiters) {
     }
     return out;
   };
-  return '^' + parse('') + '$';
+  return '^' + parse('') + '(?![\\s\\S])';
 }
 def('glob.match', 3, (args) => {
   const pattern = needStr('glob.match', args, 0);
   const delims = args[1];
   const value = needStr('glob.match', args, 2);
   let delimiters = [];
-  if (Array.isArray(delims)) delimiters = delims.filter((d) => typeof d === 'string');
+  if (Array.isArray(delims)) {
+    delimiters = delims.length ? delims : ['.'];
+    for (const delim of delimiters) {
+      if (typeof delim !== 'string' || codePoints(delim).length !== 1) {
+        const type = typeof delim === 'string' ? 'rune' : 'string';
+        throw evalTypeErr('glob.match: operand 2 must be array of ' + type + 's but got array containing ' + typeName(delim));
+      }
+    }
+  }
   else if (delims !== null) throw evalTypeErr('glob.match: operand 2 must be one of {array, null} but got ' + typeName(delims));
-  const flat = delimiters.flatMap((d) => codePoints(d));
-  return new RegExp(globToRegexSource(pattern, flat), 's').test(value);
+  try { return new RegExp(globToRegexSource(pattern, delimiters), 'su').test(value); }
+  catch (error) { throw builtinErr('glob.match: ' + error.message); }
 });
 def('glob.quote_meta', 1, (args) => needStr('glob.quote_meta', args, 0)
   .replace(/([*?[\]{}!\\])/g, '\\$1'));
@@ -325,7 +355,7 @@ const UNITS = {
   b: 1, byte: 1, bytes: 1,
   kb: 1000, mb: 1000 ** 2, gb: 1000 ** 3, tb: 1000 ** 4, pb: 1000 ** 5, eb: 1000 ** 6,
   kib: 1024, mib: 1024 ** 2, gib: 1024 ** 3, tib: 1024 ** 4, pib: 1024 ** 5, eib: 1024 ** 6,
-  k: 1000, m: 1000 ** 2, g: 1000 ** 3, t: 1000 ** 4, p: 1000 ** 5,
+  k: 1000, m: 1000 ** 2, g: 1000 ** 3, t: 1000 ** 4, p: 1000 ** 5, e: 1000 ** 6,
   ki: 1024, mi: 1024 ** 2, gi: 1024 ** 3, ti: 1024 ** 4,
 };
 function parseUnits(s, name) {

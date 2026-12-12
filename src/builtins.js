@@ -4,10 +4,10 @@
 // return an array of result values, each yielded in turn.
 import {
   Num, Obj, SetV, UNDEF, objOf, setOf, emptyObj, emptySet, typeName, keyOf,
-  equal, compare, compareNums, textOf, quoteString, codePoints,
+  equal, compare, textOf, quoteString, codePoints,
   addNums, mulNums, divNums, remNums, isIntegerNum, numToBigInt, numToFloat,
   numFromFloat, numFromBigInt, truncNum, floorNum, ceilNum, decimalOf,
-  lookupValue, entriesOf, parseJSON, builtinErr, evalTypeErr, conflictErr,
+  lookupValue, entriesOf, parseJSON, utf8Encode, builtinErr, evalTypeErr,
 } from './value.js';
 
 export const BUILTINS = new Map();
@@ -32,7 +32,7 @@ export const needArr = (name, args, i) => need(name, args, i, 'array');
 export const needObj = (name, args, i) => need(name, args, i, 'object');
 export function needInt(name, args, i) {
   const v = needNum(name, args, i);
-  if (!isIntegerNum(v)) throw builtinErr(`${name}: operand ${i + 1} must be integer but got ${v.text}`);
+  if (!isIntegerNum(v)) throw evalTypeErr(`${name}: operand ${i + 1} must be integer number but got floating-point number`);
   return numToBigInt(v);
 }
 export const numOf = (x) => (typeof x === 'bigint' ? numFromBigInt(x) : new Num(String(x)));
@@ -47,10 +47,12 @@ def('gte', 2, ([a, b]) => compare(a, b) >= 0);
 
 def('plus', 2, (args) => addNums(needNum('plus', args, 0), needNum('plus', args, 1)));
 def('minus', 2, (args) => {
-  if (args[0] instanceof SetV && args[1] instanceof SetV) {
-    return setOf(args[0].elems.filter((e) => !args[1].keys.has(keyOf(e))));
+  const a = need('minus', args, 0, ['number', 'set']);
+  if (a instanceof SetV) {
+    const b = need('minus', args, 1, 'set');
+    return setOf(a.elems.filter((e) => !b.keys.has(keyOf(e))));
   }
-  return addNums(needNum('minus', args, 0), needNum('minus', args, 1), true);
+  return addNums(a, needNum('minus', args, 1), true);
 });
 def('mul', 2, (args) => mulNums(needNum('mul', args, 0), needNum('mul', args, 1)));
 def('div', 2, (args) => divNums(needNum('div', args, 0), needNum('div', args, 1)));
@@ -63,9 +65,7 @@ def('ceil', 1, (args) => ceilNum(needNum('ceil', args, 0)));
 def('floor', 1, (args) => floorNum(needNum('floor', args, 0)));
 def('round', 1, (args) => {
   const n = needNum('round', args, 0);
-  const f = floorNum(n);
-  const diff = addNums(n, f, true);
-  return compareNums(diff, new Num('0.5')) >= 0 ? addNums(f, new Num('1')) : f;
+  return truncNum(addNums(n, new Num('0.5'), decimalOf(n).sign < 0));
 });
 
 function rangeValues(name, start, stop, step) {
@@ -82,28 +82,35 @@ def('numbers.range', 2, (args) => {
   const a = needInt('numbers.range', args, 0), b = needInt('numbers.range', args, 1);
   return rangeValues('numbers.range', a, b, a <= b ? 1n : -1n);
 });
-def('numbers.range_step', 3, (args) => rangeValues('numbers.range_step',
-  needInt('numbers.range_step', args, 0), needInt('numbers.range_step', args, 1),
-  needInt('numbers.range_step', args, 2)));
+def('numbers.range_step', 3, (args) => {
+  const name = 'numbers.range_step';
+  const start = needInt(name, args, 0), stop = needInt(name, args, 1), step = needInt(name, args, 2);
+  if (step <= 0n) throw builtinErr(`${name}: step must be a positive integer`);
+  return rangeValues(name, start, stop, start <= stop ? step : -step);
+});
 
 def('to_number', 1, (args) => {
   const v = args[0];
   if (v instanceof Num) return v;
+  if (v === null) return new Num('0');
   if (typeof v === 'boolean') return new Num(v ? '1' : '0');
   if (typeof v === 'string') {
-    const t = v.trim();
-    if (/^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$/.test(t)) return new Num(t);
-    throw builtinErr(`to_number: could not parse ${quoteString(v)} as number`);
+    if (/^[+-]*(?:inf(?:inity)?|nan)$/i.test(v)) throw operandError('to_number', 0, 'valid number string', v);
+    if (/^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$/.test(v)) {
+      if (Number.isFinite(Number(v))) return new Num(v);
+      throw builtinErr(`to_number: strconv.ParseFloat: parsing ${quoteString(v)}: value out of range`);
+    }
+    throw builtinErr(`to_number: strconv.ParseFloat: parsing ${quoteString(v)}: invalid syntax`);
   }
-  throw operandError('to_number', 0, 'one of {boolean, number, string}', v);
+  throw operandError('to_number', 0, 'one of {null, boolean, number, string}', v);
 });
 def('format_int', 2, (args) => {
-  const x = needInt('format_int', args, 0);
-  const base = needInt('format_int', args, 1);
-  if (![2n, 8n, 10n, 16n].includes(base)) {
-    throw builtinErr(`format_int: operand 2 must be one of {2, 8, 10, 16} but got ${base}`);
+  const x = needNum('format_int', args, 0);
+  const base = needNum('format_int', args, 1).text;
+  if (!['2', '8', '10', '16'].includes(base)) {
+    throw evalTypeErr('format_int: operand 2 must be one of {2, 8, 10, 16}');
   }
-  return x.toString(Number(base));
+  return numToBigInt(truncNum(x)).toString(Number(base));
 });
 
 // bits over arbitrary-precision integers
@@ -174,20 +181,12 @@ def('array.slice', 3, (args) => {
   const xs = needArr('array.slice', args, 0);
   let start = Number(needInt('array.slice', args, 1));
   let end = Number(needInt('array.slice', args, 2));
-  if (start < 0) start = Math.max(0, xs.length + start);
-  if (end < 0) end = Math.max(0, xs.length + end);
-  start = Math.min(start, xs.length);
+  start = Math.max(0, Math.min(start, xs.length));
   end = Math.max(start, Math.min(end, xs.length));
   return xs.slice(start, end);
 });
 def('array.reverse', 1, (args) => [...needArr('array.reverse', args, 0)].reverse());
-def('array.flatten', 1, (args) => {
-  const xs = needArr('array.flatten', args, 0);
-  const out = [];
-  const walk = (v) => { if (Array.isArray(v)) v.forEach(walk); else out.push(v); };
-  xs.forEach(walk);
-  return out;
-});
+def('array.flatten', 1, (args) => needArr('array.flatten', args, 0).flat());
 
 def('and', 2, (args) => {
   const a = need('and', args, 0, 'set'), b = need('and', args, 1, 'set');
@@ -234,7 +233,8 @@ def('object.keys', 1, (args) => setOf(needObj('object.keys', args, 0).pairs.map(
 function keySet(name, v) {
   if (v instanceof SetV) return v.keys;
   if (Array.isArray(v)) return new Set(v.map(keyOf));
-  throw operandError(name, 1, 'one of {array, set}', v);
+  if (v instanceof Obj) return new Set(v.map.keys());
+  throw operandError(name, 1, 'one of {object, set, array}', v);
 }
 def('object.remove', 2, (args) => {
   const obj = needObj('object.remove', args, 0);
@@ -267,6 +267,16 @@ def('object.union_n', 1, (args) => {
   return out;
 });
 export function isSubset(superV, subV) {
+  if (Array.isArray(superV)) {
+    if (subV instanceof SetV) {
+      return subV.elems.every((element) => superV.some((item) => equal(item, element)));
+    }
+    if (Array.isArray(subV)) {
+      if (subV.length === 0) return true;
+      return superV.some((_, start) => start + subV.length <= superV.length &&
+        subV.every((item, i) => equal(item, superV[start + i])));
+    }
+  }
   if (superV instanceof SetV && subV instanceof SetV) {
     return subV.elems.every((e) => superV.keys.has(keyOf(e)));
   }
@@ -274,19 +284,14 @@ export function isSubset(superV, subV) {
     return subV.pairs.every(([k, v]) => {
       const hit = lookupValue(superV, k);
       if (hit === UNDEF) return false;
-      if ((hit instanceof Obj && v instanceof Obj) || (hit instanceof SetV && v instanceof SetV)) {
-        return isSubset(hit, v);
-      }
-      return equal(hit, v);
+      return isSubset(hit, v);
     });
   }
   return equal(superV, subV);
 }
-def('object.subset', 2, (args) => {
-  need('object.subset', args, 0, ['object', 'set']);
-  need('object.subset', args, 1, ['object', 'set']);
-  return isSubset(args[0], args[1]);
-});
+def('object.subset', 2, (args) => isSubset(
+  need('object.subset', args, 0, ['object', 'set', 'array']),
+  need('object.subset', args, 1, ['object', 'set', 'array'])));
 
 // ---- types -------------------------------------------------------------------
 for (const [name, t] of [
@@ -358,11 +363,15 @@ function cpIndexOf(s, sub, fromCp = 0) {
   if (at < 0) return -1;
   return fromCp + codePoints(hay.slice(0, at)).length;
 }
-def('indexof', 2, (args) => numOf(cpIndexOf(needStr('indexof', args, 0), needStr('indexof', args, 1))));
+def('indexof', 2, (args) => {
+  const s = needStr('indexof', args, 0), sub = needStr('indexof', args, 1);
+  if (sub === '') throw builtinErr('indexof: empty search character');
+  return numOf(cpIndexOf(s, sub));
+});
 def('indexof_n', 2, (args) => {
   const s = needStr('indexof_n', args, 0), sub = needStr('indexof_n', args, 1);
   const out = [];
-  if (sub === '') return codePoints(s).map((_, i) => numOf(i)).concat(numOf(codePoints(s).length));
+  if (sub === '') throw builtinErr('indexof_n: empty search character');
   let from = 0;
   for (;;) {
     const at = cpIndexOf(s, sub, from);
@@ -439,8 +448,8 @@ def('sprintf', 2, (args) => {
   let reordered = false;
   let i = 0;
   const pad = (body, width, left, zero, sign) => {
-    if (body.length >= width) return body;
-    const fill = width - body.length;
+    const fill = width - codePoints(body).length;
+    if (fill <= 0) return body;
     if (left) return body + ' '.repeat(fill);
     if (zero && sign) return sign + '0'.repeat(fill) + body.slice(sign.length);
     if (zero) return '0'.repeat(fill) + body;
@@ -488,6 +497,12 @@ def('sprintf', 2, (args) => {
       body = typeof value === 'string' ? quoteString(value) : textOf(value);
     } else if (verb === 't') {
       body = typeof value === 'boolean' ? String(value) : textOf(value);
+    } else if ((verb === 'x' || verb === 'X') && typeof value === 'string') {
+      const bytes = utf8Encode(value).slice(0, precision ?? undefined);
+      const prefix = flags.includes('#') && bytes.length > 0 ? verb === 'x' ? '0x' : '0X' : '';
+      const digits = [...bytes].map((byte) => byte.toString(16).padStart(2, '0'));
+      if (verb === 'X') digits.forEach((digit, i) => { digits[i] = digit.toUpperCase(); });
+      body = flags.includes(' ') ? digits.map((digit) => prefix + digit).join(' ') : prefix + digits.join('');
     } else if ('dxXobc'.includes(verb)) {
       if (!(value instanceof Num)) { body = `%!${verb}(${typeName(value)}=${textOf(value)})`; }
       else if (verb === 'c') {
@@ -539,24 +554,33 @@ export function marshalJSON(v, htmlEscape = true) {
   if (Array.isArray(v)) return '[' + v.map((el) => marshalJSON(el, htmlEscape)).join(',') + ']';
   if (v instanceof SetV) return '[' + v.elems.map((el) => marshalJSON(el, htmlEscape)).join(',') + ']';
   if (v instanceof Obj) {
-    return '{' + v.pairs.map(([k, val]) => {
-      const keyText = typeof k === 'string' ? k : (k instanceof Num ? k.text : textOf(k));
-      return marshalJSON(keyText, htmlEscape) + ':' + marshalJSON(val, htmlEscape);
-    }).join(',') + '}';
+    const pairs = new Map();
+    for (const [key, value] of v.pairs) {
+      pairs.set(typeof key === 'string' ? key : marshalJSON(key), value);
+    }
+    const keys = [...pairs.keys()].sort(compare);
+    return '{' + keys.map((key) =>
+      marshalJSON(key, htmlEscape) + ':' + marshalJSON(pairs.get(key), htmlEscape)).join(',') + '}';
   }
   throw builtinErr('json.marshal: unsupported value');
 }
 def('json.marshal', 1, ([v]) => marshalJSON(v));
 def('json.marshal_with_options', 2, (args) => {
   const opts = needObj('json.marshal_with_options', args, 1);
-  const get = (k, dflt) => { const h = lookupValue(opts, k); return h === UNDEF ? dflt : h; };
-  const pretty = get('pretty', false) === true;
-  const indent = get('indent', '  ');
-  const prefix = get('prefix', '');
+  for (const [key, value] of opts.pairs) {
+    if (key === 'pretty' && typeof value === 'boolean') continue;
+    if ((key === 'prefix' || key === 'indent') && typeof value === 'string') continue;
+    const type = key === 'pretty' ? 'bool' : key === 'prefix' || key === 'indent' ? 'string' : null;
+    const reason = type ? 'key ' + key + ' failed cast to ' + type : 'object contained unknown key ' + textOf(key);
+    throw evalTypeErr('json.marshal_with_options: operand 2 ' + reason);
+  }
+  const indent = lookupValue(opts, 'indent');
+  const prefix = lookupValue(opts, 'prefix');
+  const pretty = lookupValue(opts, 'pretty');
   const compact = marshalJSON(args[0]);
-  if (!pretty) return compact;
-  const ind = typeof indent === 'string' ? indent : '  ';
-  const pre = typeof prefix === 'string' ? prefix : '';
+  if (pretty === false || (pretty === UNDEF && indent === UNDEF && prefix === UNDEF)) return compact;
+  const ind = indent === UNDEF ? '\t' : indent;
+  const pre = prefix === UNDEF ? '' : prefix;
   // Re-indent the compact form (strings contain no raw newlines).
   let out = '', depth = 0, inString = false;
   for (let i = 0; i < compact.length; i++) {
@@ -586,71 +610,58 @@ def('json.unmarshal', 1, (args) => {
   catch (e) { throw builtinErr(`json.unmarshal: ${e.message}`); }
 });
 def('json.is_valid', 1, (args) => {
-  const s = needStr('json.is_valid', args, 0);
-  try { parseJSON(s); return true; } catch { return false; }
+  if (typeof args[0] !== 'string') return false;
+  try { parseJSON(args[0], false); return true; } catch { return false; }
 });
 def('json.pointer_escape', 1, (args) => needStr('json.pointer_escape', args, 0)
   .replace(/~/g, '~0').replace(/\//g, '~1'));
 
-function pathList(name, v) {
-  const items = v instanceof SetV ? v.elems : Array.isArray(v) ? v : null;
-  if (!items) throw operandError(name, 1, 'one of {array, set}', v);
-  return items.map((p) => {
-    if (typeof p === 'string') return [p];
-    if (Array.isArray(p)) return p;
-    throw operandError(name, 1, 'array of paths', p);
-  });
+export function parseJSONPath(name, path) {
+  if (typeof path === 'string') {
+    return path === '' ? [] : path.replace(/^\/+/, '').split('/')
+      .map((segment) => segment.replace(/~1/g, '/').replace(/~0/g, '~'));
+  }
+  if (Array.isArray(path)) return path;
+  throw operandError(name, 1, 'one of {set, array} containing string paths or array of path segments', path);
 }
-def('json.remove', 2, (args) => {
-  let doc = args[0];
-  for (const path of pathList('json.remove', args[1])) doc = removeAtPath(doc, path);
-  return doc;
-});
-function removeAtPath(doc, path) {
-  if (path.length === 0) return doc;
-  const [head, ...rest] = path;
-  if (doc instanceof Obj) {
-    const pairs = [];
-    for (const [k, v] of doc.pairs) {
-      if (equal(k, head)) {
-        if (rest.length > 0) pairs.push([k, removeAtPath(v, rest)]);
-      } else pairs.push([k, v]);
+
+function jsonPathTree(name, operand) {
+  const paths = operand instanceof SetV ? operand.elems : operand;
+  if (!Array.isArray(paths)) throw operandError(name, 1, 'one of {set, array}', operand);
+  const root = new Map();
+  for (const value of paths) {
+    const path = parseJSONPath(name, value);
+    let node = root;
+    for (const [index, key] of path.entries()) {
+      if (node === null) break;
+      const id = keyOf(key);
+      if (index === path.length - 1) node.set(id, null);
+      else if (!node.has(id)) node.set(id, new Map());
+      node = node.get(id);
     }
-    return objOf(pairs);
   }
-  if (Array.isArray(doc) && head instanceof Num && isIntegerNum(head)) {
-    const i = Number(numToBigInt(head));
-    if (i < 0 || i >= doc.length) return doc;
-    if (rest.length === 0) return doc.filter((_, j) => j !== i);
-    return doc.map((el, j) => (j === i ? removeAtPath(el, rest) : el));
-  }
-  return doc;
+  return root;
 }
-def('json.filter', 2, (args) => {
-  const doc = args[0];
-  const mask = args[1];
-  const paths = [];
-  const collect = (m, prefix) => {
-    if (m instanceof Obj) {
-      if (m.pairs.length === 0) paths.push(prefix);
-      for (const [k, v] of m.pairs) collect(v, [...prefix, k]);
-    } else if (m instanceof SetV) {
-      for (const el of m.elems) {
-        if (Array.isArray(el)) paths.push(el);
-        else if (typeof el === 'string') paths.push([el]);
-      }
-    } else if (Array.isArray(m)) paths.push(m);
-  };
-  collect(mask, []);
-  let out = emptyObj();
-  for (const path of paths) {
-    let cur = doc;
-    for (const seg of path) { cur = lookupValue(cur, seg); if (cur === UNDEF) break; }
-    if (cur === UNDEF) continue;
-    out = setAtPath(out, path, cur);
+
+function selectJSONPaths(value, paths, keep) {
+  if (paths === undefined) return keep ? UNDEF : value;
+  if (paths === null) return keep ? value : UNDEF;
+  const entries = entriesOf(value);
+  if (!entries) return keep ? UNDEF : value;
+  const pairs = [];
+  for (const [key, item] of entries) {
+    const segment = Array.isArray(value) ? key.text : key;
+    const selected = selectJSONPaths(item, paths.get(keyOf(segment)), keep);
+    if (selected !== UNDEF) pairs.push([key, selected]);
   }
-  return out;
-});
+  if (value instanceof Obj) return objOf(pairs);
+  const items = pairs.map(([, item]) => item);
+  return Array.isArray(value) ? items : setOf(items);
+}
+
+for (const [name, keep] of [['json.filter', true], ['json.remove', false]]) {
+  def(name, 2, (args) => selectJSONPaths(needObj(name, args, 0), jsonPathTree(name, args[1]), keep));
+}
 export function setAtPath(doc, path, value) {
   if (path.length === 0) return value;
   const [head, ...rest] = path;

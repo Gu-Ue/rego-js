@@ -90,7 +90,7 @@ node test/run.mjs     # or: npm test
 node main.ts          # smoke demo
 ```
 
-The suite (368 assertions) covers language features, undefined propagation,
+The suite (466 assertions) covers language features, undefined propagation,
 conflicts, defaults, else, comprehensions and shadowing, `with` modifiers,
 imports, destructuring, ordering/equality, exact numbers, builtin families,
 error codes, and strict vs non-strict builtin errors.
@@ -136,4 +136,4 @@ Honest shortfalls relative to OPA v1.23:
 
 MIT (see `LICENSE`).
 
-Verified locally on 2026-12-12: `node test/run.mjs` — 368 passed, 0 failed.
+Verified locally on 2026-12-12: `node test/run.mjs` — 466 passed, 0 failed.

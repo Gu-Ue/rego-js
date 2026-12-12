@@ -58,7 +58,7 @@ export function rego(options = {}) {
         if (env.vars.has(renamed)) bindings.push([original, env.vars.get(renamed)]);
       }
       const expressions = program.query.map((lit, index) => ({
-        value: values.get(index) ?? true,
+        value: values.get(index),
         text: lit.text,
         row: lit.line,
         column: lit.col,

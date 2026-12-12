@@ -128,14 +128,14 @@ export function tokenize(text) {
       push(KEYWORDS.has(word) ? 'keyword' : 'ident', word, start, tokLine, tokCol);
       continue;
     }
-    if (/[0-9]/.test(ch)) {
-      const m = /^[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?/.exec(text.slice(i));
+    if (/[0-9]/.test(ch) || (ch === '.' && /[0-9]/.test(text[i + 1] ?? ''))) {
+      const m = /^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?/.exec(text.slice(i));
       i += m[0].length;
       // A number directly followed by a letter/dot-digit is a parse error in OPA.
       if (i < text.length && /[A-Za-z_]/.test(text[i])) {
         throw parseErr(`illegal number format at ${tokLine}:${tokCol}`);
       }
-      push('number', new Num(m[0]), start, tokLine, tokCol);
+      push('number', new Num(ch === '.' ? '0' + m[0] : m[0]), start, tokLine, tokCol);
       continue;
     }
     if (ch === '"') {

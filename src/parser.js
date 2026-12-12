@@ -8,8 +8,15 @@ const INFIX = {
   '|': [3, 'or'], '&': [4, 'and'], '+': [5, 'plus'], '-': [5, 'minus'],
   '*': [6, 'mul'], '/': [6, 'div'], '%': [6, 'rem'],
 };
+const FUTURE_KEYWORDS = new Set(['contains', 'every', 'if', 'in', 'not', 'and', 'or']);
 
 let wildcardCounter = 0;
+
+function invalidDefaultTerm(term) {
+  if (['ref', 'var', 'call'].includes(term.kind)) return term.kind;
+  if (term.kind === 'array' || term.kind === 'set') return term.items.map(invalidDefaultTerm).find(Boolean);
+  if (term.kind === 'object') return term.entries.flat().map(invalidDefaultTerm).find(Boolean);
+}
 
 export class Parser {
   constructor(text) {
@@ -18,11 +25,13 @@ export class Parser {
     this.tokens = tokens;
     this.comments = comments;
     this.pos = 0;
+    this.notBodies = false;
   }
   peek(n = 0) { return this.tokens[Math.min(this.pos + n, this.tokens.length - 1)]; }
   next() { return this.tokens[this.pos++]; }
   at(value) { const t = this.peek(); return (t.type === 'punct' || t.type === 'keyword') && t.value === value; }
   atType(type) { return this.peek().type === type; }
+  keywordRef() { return this.atType('keyword') && this.peek(1).value === '.'; }
   accept(value) { if (this.at(value)) return this.next(); return null; }
   expect(value) {
     if (!this.at(value)) this.fail(`expected ${value} but got ${this.describe(this.peek())}`);
@@ -47,15 +56,25 @@ export class Parser {
     for (;;) {
       while (this.accept(';')) { /* separators between rules */ }
       if (this.atType('eof')) break;
-      if (this.at('import')) {
+      if (this.at('import') && !this.keywordRef()) {
         if (rules.length > 0) this.fail('import must come before rules');
         this.next();
         const path = this.parseDottedPath();
         let alias = null;
         if (this.accept('as')) {
           const t = this.next();
-          if (t.type !== 'ident') this.fail('expected import alias');
+          if (t.type !== 'ident' || t.value === 'data' || t.value === 'input') this.fail('expected import alias');
           alias = t.value;
+        }
+        const [root, group, keyword] = path;
+        if (!['data', 'input', 'rego', 'future'].includes(root)) this.fail('invalid import root');
+        if (root === 'rego' && (alias || path.length !== 2 || !['v1', 'v2'].includes(group))) {
+          this.fail('invalid rego import');
+        }
+        if (root === 'future' && (alias || group !== 'keywords' || path.length > 3 ||
+          (keyword && !FUTURE_KEYWORDS.has(keyword)))) this.fail('invalid future keyword import');
+        if ((root === 'rego' && group === 'v2') || (root === 'future' && (!keyword || keyword === 'not'))) {
+          this.notBodies = true;
         }
         imports.push({ path, alias });
         continue;
@@ -93,16 +112,20 @@ export class Parser {
 
   parseRule(index) {
     const start = this.peek();
-    const isDefault = !!this.accept('default');
+    const isDefault = !this.keywordRef() && !!this.accept('default');
+    const keywordRef = this.keywordRef();
     const nameTok = this.next();
-    if (nameTok.type !== 'ident') this.fail(`expected rule name but got ${this.describe(nameTok)}`);
+    if (nameTok.type !== 'ident' && !keywordRef) this.fail(`expected rule name but got ${this.describe(nameTok)}`);
     const path = [];
+    let bracketHead = false;
     for (;;) {
       if (this.accept('.')) {
+        bracketHead = false;
         const seg = this.next();
         if (seg.type !== 'ident' && seg.type !== 'keyword') this.fail('expected field name after .');
         path.push({ kind: 'scalar', value: seg.value });
       } else if (this.at('[')) {
+        bracketHead = true;
         this.next();
         path.push(this.parseTerm());
         this.expect(']');
@@ -121,22 +144,29 @@ export class Parser {
       this.expect(')');
     }
     const rule = {
-      kind: 'rule', default: isDefault, name: nameTok.value, path, args,
+      kind: 'rule', default: isDefault, name: nameTok.value, path, args, bracketHead,
       contains: null, value: null, body: [], else: null, module: index,
       line: start.line, col: start.col, text: '',
     };
     this.parseRuleTail(rule);
+    if (isDefault) {
+      const invalid = rule.value && invalidDefaultTerm(rule.value);
+      if (invalid || (args && (args.some((arg) => arg.kind !== 'var') ||
+          new Set(args.map((arg) => arg.name)).size !== args.length))) {
+        this.fail('illegal default rule');
+      }
+    }
     // else chains
     let tail = rule;
-    while (this.at('else')) {
-      this.next();
+    while (this.at('else') && !this.keywordRef()) {
+      const elseStart = this.next();
       const elseRule = {
         kind: 'rule', default: false, name: rule.name, path: rule.path, args: rule.args,
         contains: null, value: null, body: [], else: null, module: index,
-        line: start.line, col: start.col, text: '',
+        line: elseStart.line, col: elseStart.col, text: '',
       };
       if (this.accept(':=') || this.accept('=')) elseRule.value = this.parseTerm();
-      if (this.accept('if')) elseRule.body = this.parseRuleBody();
+      if (!this.keywordRef() && this.accept('if')) elseRule.body = this.parseRuleBody();
       else if (this.at('{')) this.fail('else body requires if in Rego v1');
       tail.else = elseRule;
       tail = elseRule;
@@ -146,9 +176,9 @@ export class Parser {
   }
 
   parseRuleTail(rule) {
-    if (this.accept('contains')) rule.contains = this.parseTerm();
+    if (!this.keywordRef() && this.accept('contains')) rule.contains = this.parseTerm();
     else if (this.accept(':=') || this.accept('=')) rule.value = this.parseTerm();
-    if (this.accept('if')) rule.body = this.parseRuleBody();
+    if (!this.keywordRef() && this.accept('if')) rule.body = this.parseRuleBody();
     else if (this.at('{')) this.fail('rule body requires if in Rego v1');
   }
 
@@ -186,17 +216,19 @@ export class Parser {
   parseLiteral() {
     const start = this.peek();
     let negated = false;
-    if (this.accept('not')) negated = true;
+    if (!this.keywordRef() && this.accept('not')) negated = true;
     let lit;
-    if (!negated && this.at('some')) lit = this.parseSome();
-    else if (!negated && this.at('every')) lit = this.parseEvery();
+    if (negated && this.notBodies && this.accept('{')) lit = { kind: 'notBody', body: this.parseBody('}') };
+    else if (!negated && this.at('some') && !this.keywordRef()) lit = this.parseSome();
+    else if (!negated && this.at('every') && !this.keywordRef()) lit = this.parseEvery();
     else {
       if (negated && (this.at('some') || this.at('every'))) this.fail('not cannot precede some/every');
       lit = { kind: 'expr', term: this.parseExprTerm() };
     }
     lit.negated = negated;
+    if (negated) lit.improvedNot = this.notBodies;
     lit.with = [];
-    while (this.at('with')) {
+    while (this.at('with') && !this.keywordRef()) {
       this.next();
       const target = this.parseDottedPath();
       this.expect('as');
@@ -218,7 +250,7 @@ export class Parser {
       this.next();
       const second = this.parseTerm(0, 'in');
       if (this.accept('in')) {
-        term = { kind: 'member', key: first, value: second, domain: this.parseTerm(1) };
+        term = this.parseKeyValueMembership(first, second);
       } else {
         this.pos = mark;
       }
@@ -227,6 +259,14 @@ export class Parser {
     if (this.at('=') && !this.peek().nl) {
       this.next();
       return { kind: 'unify', lhs: term, rhs: this.parseTerm() };
+    }
+    return term;
+  }
+
+  parseKeyValueMembership(key, value) {
+    let term = { kind: 'member', key, value, domain: this.parseTerm(1) };
+    while (this.accept('in')) {
+      term = { kind: 'member', key: null, value: term, domain: this.parseTerm(1) };
     }
     return term;
   }
@@ -300,7 +340,7 @@ export class Parser {
     if (t.type === 'number' || t.type === 'string') {
       this.next();
       node = { kind: 'scalar', value: t.value };
-    } else if (t.type === 'keyword' && (t.value === 'true' || t.value === 'false' || t.value === 'null')) {
+    } else if (t.type === 'keyword' && !this.keywordRef() && (t.value === 'true' || t.value === 'false' || t.value === 'null')) {
       this.next();
       node = { kind: 'scalar', value: t.value === 'null' ? null : t.value === 'true' };
     } else if (t.type === 'template') {
@@ -327,11 +367,12 @@ export class Parser {
         this.next();
         const second = this.parseTerm(0, 'in');
         if (this.accept('in')) {
-          node = { kind: 'member', key: node, value: second, domain: this.parseTerm(1) };
+          node = this.parseKeyValueMembership(node, second);
         } else this.pos = mark;
       }
       this.expect(')');
-    } else if (t.type === 'ident' || (t.type === 'keyword' && t.value === 'contains' && this.peek(1).value === '(')) {
+    } else if (t.type === 'ident' || this.keywordRef() ||
+        (t.type === 'keyword' && t.value === 'contains' && this.peek(1).value === '(')) {
       this.next();
       if (t.value === 'set' && this.at('(') && this.peek(1).value === ')') {
         this.next(); this.next();

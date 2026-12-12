@@ -2,9 +2,9 @@
 // heads, and functions. Imported by eval.js; imports the body/term
 // evaluators back (circular, function declarations only).
 import {
-  UNDEF, objOf, setOf, keyOf, equal, textOf, conflictErr, err,
+  UNDEF, objOf, setOf, keyOf, equal, lookupValue, textOf, conflictErr, err,
 } from './value.js';
-import { pathKey } from './compile.js';
+import { pathKey, ruleLocation } from './compile.js';
 import { Env, evalBody, evaluateTerm, matchPattern } from './eval.js';
 
 // ---- rules ---------------------------------------------------------------------------
@@ -54,7 +54,7 @@ function* ruleValues(ctx, rule, argValues = null) {
     for (const startEnv of matched) {
       for (const bodyEnv of evalBody(link.body, startEnv)) {
         const valueTerm = link.value ?? { kind: 'scalar', value: true };
-        for (const [value] of evaluateTerm(valueTerm, bodyEnv)) values.push(value);
+        for (const [value] of evaluateTerm(valueTerm, bodyEnv)) values.push({ value, rule: link });
       }
     }
     if (values.length > 0) { yield* values; return; }
@@ -65,22 +65,32 @@ function distinctValues(values) {
   for (const v of values) if (!seen.has(keyOf(v))) seen.set(keyOf(v), v);
   return [...seen.values()];
 }
-function evalComplete(ctx, set) {
-  const values = [];
-  for (const rule of set.rules) values.push(...ruleValues(ctx, rule));
-  const distinct = distinctValues(values);
-  if (distinct.length > 1) {
-    throw conflictErr(
-      `rule data.${set.path.join('.')} produced conflicting values:\n` +
-      distinct.map((v) => '  ' + textOf(v)).join('\n'));
+function singleRuleValue(ctx, set, args = null) {
+  let first;
+  const conflicts = [];
+  for (const rule of set.rules) {
+    let different;
+    for (const result of ruleValues(ctx, rule, args)) {
+      first ??= result;
+      if (!different && !equal(first.value, result.value)) different = result;
+    }
+    if (different) conflicts.push(different);
   }
-  if (distinct.length === 1) return distinct[0];
+  if (conflicts.length > 0) {
+    const subject = args === null ? 'rule' : 'function';
+    const suffix = args === null ? '' : ' for the same inputs';
+    const details = [first, ...conflicts].map(({ value, rule }) =>
+      `  ${textOf(value)} at ${ruleLocation(rule)}`).join('\n');
+    throw conflictErr(`${subject} data.${set.path.join('.')} produced conflicting values${suffix}:\n${details}`);
+  }
+  if (first) return first.value;
   if (set.defaultRule) {
-    const defaults = distinctValues([...ruleValues(ctx, set.defaultRule)]);
-    if (defaults.length > 1) throw conflictErr('object keys must be unique');
-    if (defaults.length === 1) return defaults[0];
+    for (const { value } of ruleValues(ctx, set.defaultRule, args)) return value;
   }
   return UNDEF;
+}
+function evalComplete(ctx, set) {
+  return singleRuleValue(ctx, set);
 }
 function evalPartialSet(ctx, set) {
   const elements = [];
@@ -124,13 +134,16 @@ export function lookupObjectRule(ctx, set, soughtKey) {
   if (distinct.length > 1) throw conflictErr('object keys must be unique');
   return distinct.length === 1 ? distinct[0] : UNDEF;
 }
-function evalRefRule(ctx, set) {
+export function lookupRefRule(ctx, set, key) {
+  return lookupValue(evalRefRule(ctx, set, key), key);
+}
+function evalRefRule(ctx, set, soughtKey = UNDEF) {
   // Nested insertion: each entry is (segment values, leaf value, isContains).
   const rootNode = { children: new Map(), leafValues: [], leafSet: [] };
   let any = false;
   for (const rule of set.rules) {
     for (const bodyEnv of evalBody(rule.body, new Env(ctx))) {
-      const segmentTerms = rule.rest;
+      const segmentTerms = rule.key ? [rule.key] : rule.rest;
       const collect = (index, segments, currentEnv) => {
         if (index === segmentTerms.length) {
           const leafTerm = rule.contains ?? rule.value ?? { kind: 'scalar', value: true };
@@ -149,21 +162,23 @@ function evalRefRule(ctx, set) {
           return;
         }
         for (const [segValue, env2] of evaluateTerm(segmentTerms[index], currentEnv)) {
+          if (index === 0 && soughtKey !== UNDEF && !equal(segValue, soughtKey)) continue;
           collect(index + 1, [...segments, segValue], env2);
         }
       };
       collect(0, [], bodyEnv);
     }
   }
-  if (!any) return UNDEF;
+  if (!any) return set.rules.some((rule) => rule.key) ? objOf([]) : UNDEF;
   const convert = (node) => {
     if (node.children.size > 0) {
+      if (node.leafValues.length || node.leafSet.length) throw conflictErr('object keys must be unique');
       return objOf([...node.children.values()].map((child) => [child.key, convert(child)]));
     }
     if (node.leafSet.length > 0) return setOf(node.leafSet);
     const distinct = distinctValues(node.leafValues);
     if (distinct.length > 1) {
-      throw conflictErr(`rule data.${set.path.join('.')} produced conflicting values`);
+      throw conflictErr('object keys must be unique');
     }
     return distinct[0];
   };
@@ -173,20 +188,8 @@ export function callFunction(set, args, ctx) {
   if (ctx.depth > 1000) throw err('rego_recursion_error', 'evaluation depth exceeded');
   ctx.depth++;
   try {
-    const values = [];
-    for (const rule of set.rules) values.push(...ruleValues(ctx, rule, args));
-    const distinct = distinctValues(values);
-    if (distinct.length > 1) {
-      throw conflictErr(
-        `function data.${set.path.join('.')} produced conflicting values for the same inputs:\n` +
-        distinct.map((v) => '  ' + textOf(v)).join('\n'));
-    }
-    if (distinct.length === 1) return distinct;
-    if (set.defaultRule) {
-      const defaults = distinctValues([...ruleValues(ctx, set.defaultRule, args)]);
-      if (defaults.length >= 1) return [defaults[0]];
-    }
-    return [];
+    const value = singleRuleValue(ctx, set, args);
+    return value === UNDEF ? [] : [value];
   } finally {
     ctx.depth--;
   }
