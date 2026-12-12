@@ -135,3 +135,5 @@ Honest shortfalls relative to OPA v1.23:
 ## License
 
 MIT (see `LICENSE`).
+
+Verified locally on 2026-12-12: `node test/run.mjs` — 368 passed, 0 failed.
